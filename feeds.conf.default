@@ -6,6 +6,7 @@ src-git telephony https://github.com/openwrt/telephony.git
 src-git pon_drivers https://github.com/zanbzx/openwrt-pon-drivers.git
 src-git pon_userspace https://github.com/zanbzx/OpenWrt_ONU_CONFIG.git
 src-git luci_airoha https://github.com/naoki66/luci-app-airoha.git
+src-git gecoosac https://github.com/laipeng668/luci-app-gecoosac.git
 #src-git targets https://github.com/openwrt/targets.git
 #src-git oldpackages http://git.openwrt.org/packages.git
 #src-link custom /usr/src/openwrt/custom-feed
