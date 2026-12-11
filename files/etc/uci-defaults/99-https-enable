@@ -1,0 +1,17 @@
+#!/bin/sh
+# Enable LuCI HTTPS and disable unusable OpenSSL engines on Airoha platform.
+# Runs once on first boot. Safe to keep: idempotent.
+
+# 1) Enable HTTPS listener on uhttpd (only if not already set)
+if [ -z "$(uci -q get uhttpd.main.listen_https)" ]; then
+	uci add_list uhttpd.main.listen_https='0.0.0.0:443'
+	uci commit uhttpd
+fi
+
+# 2) Disable afalg / devcrypto engines: this platform has no AF_ALG socket,
+#    loading these engines breaks TLS handshake (internal error / alert 80).
+uci set openssl.afalg.enabled='0' 2>/dev/null
+uci set openssl.devcrypto.enabled='0' 2>/dev/null
+uci commit openssl 2>/dev/null
+
+exit 0

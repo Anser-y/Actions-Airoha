@@ -1,0 +1,29 @@
+#!/bin/sh
+# 注释镜像上不存在的 feed，避免 apk update 报 wget error 8
+# 背景：PonWrt 的 distfeeds 里写了 gecoosac / luci_airoha / pon_drivers /
+# pon_userspace 四个 feed，但镜像 mirrors.vsean.net 上这几个索引均为 404，
+# 导致软件包页面「更新列表」报错，且每次 apk 调用都要白等这几个源。
+#
+# 幂等：已注释的行不会再被加 #。
+# 放在 /usr/libexec 是为了给「首启自动修复」(uci-defaults 97-fix-apk-feeds)
+# 和「LuCI → 自定义命令 → 修复软件源」按钮复用同一份实现，避免两边逻辑漂移。
+
+F=/etc/apk/repositories.d/distfeeds.list
+[ -f "$F" ] || exit 0
+
+awk -v feeds="gecoosac luci_airoha pon_drivers pon_userspace" '
+BEGIN { n = split(feeds, arr, " ") }
+{
+	line = $0
+	if (substr(line, 1, 1) != "#") {
+		for (i = 1; i <= n; i++) {
+			if (index(line, "cortex-a53/" arr[i] "/packages.adb")) {
+				line = "#" line
+				break
+			}
+		}
+	}
+	print line
+}' "$F" > "$F.new" && mv "$F.new" "$F"
+
+exit 0

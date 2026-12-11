@@ -1,0 +1,29 @@
+#!/bin/sh
+# 固化 XG-PON BWmap 策略：xgpon_stock_bwmap=1（写 0x00820000，兼容联运商 OLT）。
+#
+# 第一层：/etc/modules.d/airoha-xpon 带 insmod 参数，开机生效（主路径）。
+# 第二层：本脚本兜底——模块已加载但参数被改回 0 时再写一次。
+# 节点不存在（无 PON 硬件、或换用别的驱动）时静默退出，绝不报错中断首启。
+# 幂等：写成功后 sysfs 读回为 "Y"。
+
+PARAM=/sys/module/airoha_xpon/parameters/xgpon_stock_bwmap
+
+set_param() {
+	[ -e "$1" ] || return 0
+	[ "$(cat "$1" 2>/dev/null)" = "Y" ] && return 0
+	echo 1 > "$1" 2>/dev/null
+}
+
+if [ -e "$PARAM" ]; then
+	set_param "$PARAM"
+	[ "$(cat "$PARAM" 2>/dev/null)" = "Y" ] || \
+		logger -t pon-bwmap "写入 $PARAM 失败，PON 注册可能需要手动检查"
+fi
+
+# 部分内核版本从平台设备属性暴露同一开关，一并处理
+for f in /sys/devices/platform/soc/*/xgpon_stock_bwmap \
+         /sys/devices/platform/*/xgpon_stock_bwmap; do
+	set_param "$f"
+done
+
+exit 0

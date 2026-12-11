@@ -1,0 +1,11 @@
+#!/bin/sh
+# 首启修源：/etc/apk/repositories.d/distfeeds.list 是 build-specific 的文件，
+# sysupgrade 后会被新固件版本覆盖，所以每次刷机都要重新注释镜像上 404 的 feed。
+# 实际逻辑放在 /usr/libexec/fix-apk-feeds（与 LuCI 命令按钮共用）。
+
+S=/usr/libexec/fix-apk-feeds
+[ -f "$S" ] || exit 0
+[ -x "$S" ] || chmod 755 "$S" 2>/dev/null
+"$S" >/dev/null 2>&1
+
+exit 0

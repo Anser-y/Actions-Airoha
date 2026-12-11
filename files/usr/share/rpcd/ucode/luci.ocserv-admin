@@ -1,0 +1,649 @@
+#!/usr/bin/env ucode
+
+'use strict';
+
+/*
+ * ocserv-admin - rpcd/ucode backend
+ * 围绕 ocserv（OpenConnect/AnyConnect 服务端）提供账号/在线用户/服务控制/证书状态的
+ * 只读与操作接口。设计原则与 luci.openvpn-admin 保持一致：命令封装、原子写、参数校验、
+ * { error: '...' } 错误返回约定。
+ *
+ * 数据来源：
+ *   账号库   uci ocserv.@ocservusers     段 name/group/password（init 脚本据此重建 /var/etc/ocpasswd）
+ *   服务控制 /etc/init.d/ocserv          启停/重启（uci: ocserv.config.enable）
+ *   在线状态 occtl --json show users      已连接用户
+ *   服务器证书 /etc/ocserv/server-cert.pem / server-key.pem / ca.pem
+ *   运行配置 uci ocserv.*                 端口、max_clients、enable、zone 等
+ *
+ * 注意：
+ *   - 账号必须操作 uci 的 ocservusers 段，不能直接写 /var/etc/ocpasswd：
+ *     /etc/init.d/ocserv 的 start/reload 会先 rm -f 该文件再从 uci 重建，直接写会被清空。
+ */
+
+import { popen, readfile, writefile, access, chmod, stat } from 'fs';
+import { cursor } from 'uci';
+
+const OCPASSWD = '/var/etc/ocpasswd';
+const SERVER_CERT = '/etc/ocserv/server-cert.pem';
+const SERVER_KEY = '/etc/ocserv/server-key.pem';
+const CA_CERT = '/etc/ocserv/ca.pem';
+const INIT_SCRIPT = '/etc/init.d/ocserv';
+
+/* 临时文件名唯一性计数器：本模块被 rpcd 常驻加载，这个顶层变量跨多次 rpc 调用共享。
+ * 与 time() 组合后，即使同一秒内并发改密也不会撞名（计数器每次都 +1）。 */
+let ocphSeq = 0;
+
+/* ---------- 通用工具（与 openvpn-admin 同款） ---------- */
+
+function tostr(v) {
+	return v == null ? '' : ('' + v);
+}
+
+function shellquote(s) {
+	s = tostr(s);
+	return `'${replace(s, "'", "'\\''")}'`;
+}
+
+function command(cmd) {
+	let p = popen(cmd);
+	if (!p) return '';
+	let out = trim(p.read?.('all') || '');
+	try { p.close(); } catch (e) { }
+	return out;
+}
+
+function validName(s) {
+	return match(tostr(s || ''), /^[A-Za-z0-9_.-]{1,32}$/) !== null;
+}
+
+/* ---------- 密码哈希（关键） ---------- *
+ * ocserv 的 plain 认证并不会拿输入密码和文件里的字符串做明文比对：
+ *   plain.c 里是 cpass = 文件第 3 列；验证时 crypt(输入密码, cpass) 再与 cpass 比较。
+ * 也就是说文件第 3 列必须是 crypt 哈希（$1$/$5$/$6$...），存明文永远认证失败。
+ * 这里用包自带的 ocpasswd 生成哈希（ocpasswd 的默认算法是 MD5-crypt，输出 $1$...），
+ * 再把哈希写进 uci，init 脚本重建 /var/etc/ocpasswd 时写出去的就是合法哈希。 */
+function hashPass(pass) {
+	/* 临时文件名用「时间 + 模块级自增计数器」保证唯一：单用 time() 在同一秒内
+	 * 并发改密会撞名，互相 rm 掉对方的文件导致哈希丢失。ocphSeq 每次调用 +1，
+	 * 跨 rpc 调用共享（rpcd 常驻加载本模块），彻底消除同秒撞名。 */
+	ocphSeq = ocphSeq + 1;
+	let tmp = `/tmp/.ocph.${time()}.${ocphSeq}`;
+	command(`printf '%s\\n%s\\n' ${shellquote(pass)} ${shellquote(pass)} | ocpasswd -c ${tmp} tmpuser 2>/dev/null`);
+	let raw = access(tmp) ? tostr(readfile(tmp)) : '';
+	command(`rm -f ${tmp}`);
+	let m = match(trim(raw), /^[^:]+:[^:]*:(\$.+)$/);
+	return m ? trim(m[1]) : null;
+}
+
+function isHashed(p) {
+	p = tostr(p || '');
+	return length(p) > 0 && substr(p, 0, 1) == '$';
+}
+
+/* 把 uci 里的账号库按 init 脚本的格式写到运行文件。
+ * ocserv 每次认证都会重新 fopen 这个文件（plain.c: read_auth_pass），
+ * 所以改完账号直接重写文件即可生效，不需要 reload/restart，也不会踢掉在线用户。 */
+function syncPasswdFile() {
+	let uci = cursor();
+	uci.load('ocserv');
+	let lines = [];
+	uci.foreach('ocserv', 'ocservusers', function(s) {
+		let n = tostr(s.name || '');
+		let p = tostr(s.password || '');
+		if (!length(n) || !length(p)) return;
+		push(lines, `${n}:${tostr(s.group || '*')}:${p}`);
+	});
+	writefile(OCPASSWD, length(lines) ? join('\n', lines) + '\n' : '');
+	chmod(OCPASSWD, 0o600);
+	return length(lines);
+}
+
+/* ---------- 账号 ---------- */
+
+/* 账号机制（重要）：
+ * luci-app-ocserv 的账号不直接存 /var/etc/ocpasswd，而是存在 uci 的 ocserv.@ocservusers 段
+ * （每个段含 name/group/password 三个字段）。/etc/init.d/ocserv 的 start/reload 每次都会
+ * `rm -f /var/etc/ocpasswd` 再从 uci 的 ocservusers 段重建，所以直接写 ocpasswd 文件会
+ * 在下一次 reload/restart 时被清空。因此账号增删改必须操作 uci，再 reload 让 init 脚本重建。 */
+
+function readUsers() {
+	let out = [];
+	let uci = cursor();
+	uci.load('ocserv');
+
+	/* 顺手迁移历史明文密码：早期版本把明文写进 uci 的 password 字段，
+	 * 这种账号在 ocserv 里 100% 登录失败，这里读到就自动换成哈希并回写。 */
+	let legacy = [];
+	uci.foreach('ocserv', 'ocservusers', function(s) {
+		let name = tostr(s.name || '');
+		let pass = tostr(s.password || '');
+		if (length(name) && length(pass) && !isHashed(pass))
+			push(legacy, { sid: s['.name'], pass: pass });
+		if (length(name))
+			push(out, { user: name, group: tostr(s.group || '*') });
+	});
+
+	if (length(legacy)) {
+		for (let l in legacy) {
+			let h = hashPass(l.pass);
+			if (h) uci.set('ocserv', l.sid, 'password', h);
+		}
+		uci.commit('ocserv');
+		syncPasswdFile();
+	}
+
+	return out;
+}
+
+function userExists(u) {
+	for (let x in readUsers())
+		if (x.user == u) return true;
+	return false;
+}
+
+/* 在 uci 的 ocservusers 段里按 name 找到对应 section id（匿名段用匿名 id 标识） */
+function findUserSection(user) {
+	let uci = cursor();
+	uci.load('ocserv');
+	let found = null;
+	uci.foreach('ocserv', 'ocservusers', function(s) {
+		if (tostr(s.name) == user) found = s['.name'];
+	});
+	return found;
+}
+
+/* 新增或改密：存在则更新 password，不存在则新增匿名段。
+ * 入库前必须哈希（见 hashPass 注释），否则 ocserv plain 认证必然失败。 */
+function setUser(user, pass) {
+	if (!validName(user)) return { error: 'invalid user name' };
+	pass = tostr(pass || '');
+	if (length(pass) < 6) return { error: 'password too short (min 6)' };
+
+	let hash = hashPass(pass);
+	if (hash == null) return { error: 'failed to hash password' };
+
+	let uci = cursor();
+	uci.load('ocserv');
+	let sid = findUserSection(user);
+	if (sid == null) {
+		/* 新增匿名段 */
+		let name = uci.add('ocserv', 'ocservusers');
+		uci.set('ocserv', name, 'name', user);
+		uci.set('ocserv', name, 'group', 'default');
+		uci.set('ocserv', name, 'password', hash);
+	}
+	else {
+		uci.set('ocserv', sid, 'password', hash);
+	}
+	uci.commit('ocserv');
+	/* 直接重写运行文件：ocserv 每次认证都会重新读它，不需要 reload，不打断在线连接 */
+	syncPasswdFile();
+	return { ok: true, user: user };
+}
+
+function delUser(user) {
+	if (!validName(user)) return { error: 'invalid user name' };
+	let uci = cursor();
+	uci.load('ocserv');
+	let sid = findUserSection(user);
+	if (sid == null) return { error: 'no such user' };
+	uci.delete('ocserv', sid);
+	uci.commit('ocserv');
+	syncPasswdFile();
+	return { ok: true, user: user };
+}
+
+/* ---------- 在线用户 ---------- */
+
+/* occtl 的 socket 路径写在运行配置里（occtl-socket-file），
+ * 不能依赖 occtl 编译期默认值（本机默认 /var/run/ocserv-socket 并不存在，
+ * 直接调用只会得到空输出，页面就会显示“无在线用户”）。 */
+function occtlSocket() {
+	if (access('/var/etc/ocserv.conf')) {
+		let conf = tostr(readfile('/var/etc/ocserv.conf'));
+		let m = match(conf, /occtl-socket-file\s*=\s*(\S+)/);
+		if (m && length(m[1])) return m[1];
+	}
+	return '/var/run/occtl.socket';
+}
+
+/* 键名归一化：忽略大小写、空格、下划线、连字符。
+ * occtl 各版本对同一字段的写法差异很大（'Connected at' / Last connected at /
+ * raw_connected_at，'IPv4' / 'P-t-P IPv4'，'RX' / raw_rx），逐字匹配必然打空。 */
+function normKey(s) {
+	return lc(replace(tostr(s), /[^A-Za-z0-9]/g, ''));
+}
+
+/* 按候选名取值：先精确命中，再归一化模糊命中；'-' 是 occtl 的空值占位，视为无。 */
+function pickField(obj, names) {
+	if (obj == null || type(obj) != 'object') return null;
+	for (let n in names) {
+		let v = obj[tostr(n)];
+		if (v != null && tostr(v) != '' && tostr(v) != '-') return v;
+	}
+	let want = {};
+	for (let n in names) want[normKey(n)] = true;
+	let ks = keys(obj);
+	for (let i = 0; i < length(ks); i++) {
+		let k = ks[i];
+		if (want[normKey(k)]) {
+			let v = obj[k];
+			if (v != null && tostr(v) != '' && tostr(v) != '-') return v;
+		}
+	}
+	return null;
+}
+
+function toNum(v) {
+	if (v == null) return 0;
+	let t = type(v);
+	if (t == 'int' || t == 'double') return int(v);
+	let s = trim(tostr(v));
+	return match(s, /^-?[0-9]+$/) !== null ? int(s) : 0;
+}
+
+/* 解析 occtl --json show users 返回。
+ * 输出统一成前端可直接消费的结构：since_ts（epoch 秒）+ rx/tx（字节数），
+ * 前端据此算在线时长和速率，不再依赖 occtl 预格式化的人类可读串。 */
+/* 从 tun 设备的内核计数器取该会话流量。
+ * 本机 occtl 1.5.0 的 per-user JSON 里没有流量字段（raw_rx/raw_tx 属于
+ * `show status` 的服务器总量），所以只能按 Device 字段读 /sys 计数器。
+ * 方向：接口 rx_bytes = 客户端上传，tx_bytes = 客户端下载，
+ * 这里统一成「rx=下行(客户端收到的)、tx=上行(客户端发出的)」。 */
+function devStats(dev) {
+	let d = trim(tostr(dev || ''));
+	if (!length(d) || match(d, /^[A-Za-z0-9_.-]+$/) === null) return null;
+	let rp = `/sys/class/net/${d}/statistics/rx_bytes`;
+	let tp = `/sys/class/net/${d}/statistics/tx_bytes`;
+	if (!access(rp) || !access(tp)) return null;
+	let up = int(trim(readfile(rp) || '0'));
+	let down = int(trim(readfile(tp) || '0'));
+	return { down: down, up: up };
+}
+
+function onlineUsers() {
+	let sock = occtlSocket();
+	let raw = command(`occtl -s ${shellquote(sock)} --json show users 2>/dev/null`);
+	if (!length(raw)) return { users: [], count: 0 };
+	let obj = null;
+	try { obj = json(raw); } catch (e) { obj = null; }
+	if (obj == null || type(obj) != 'array')
+		return { users: [], count: 0, raw: raw };
+	let out = [];
+	let now = int(time());
+	for (let u in obj) {
+		let connStr = tostr(pickField(u, ['Last connected at', 'Connected at',
+			'Session started at', 'connected_at']));
+		let ts = toNum(pickField(u, ['raw_connected_at', 'raw_session_started_at',
+			'connected_at', 'rawConnectedAt']));
+		/* raw_connected_at 是 epoch 秒；拿不到时用可读串反解（date -d 兜底）。 */
+		if (!ts && length(connStr) && match(connStr, /^[0-9]+$/) === null)
+			ts = int(command(`date -d ${shellquote(connStr)} +%s 2>/dev/null`) || 0);
+		if (!ts && match(connStr, /^[0-9]+$/)) ts = int(connStr);
+
+		let dev = tostr(pickField(u, ['Device']));
+		let rx = toNum(pickField(u, ['raw_rx', 'rx', 'RX', 'bytes_in']));
+		let tx = toNum(pickField(u, ['raw_tx', 'tx', 'TX', 'bytes_out']));
+		/* 少数版本只给 kbytes_in/kbytes_out（单位 KB） */
+		if (!rx) rx = toNum(pickField(u, ['kbytes_in'])) * 1024;
+		if (!tx) tx = toNum(pickField(u, ['kbytes_out'])) * 1024;
+		/* 设备计数器优先：本机 occtl 根本不输出 per-user 流量，只能这样取 */
+		let ds = devStats(dev);
+		if (ds != null) { rx = ds.down; tx = ds.up; }
+
+		push(out, {
+			id:           tostr(pickField(u, ['ID', 'id'])),
+			user:         tostr(pickField(u, ['Username', 'username', 'User', 'user'])),
+			group:        tostr(pickField(u, ['Groupname', 'group'])),
+			/* 注意顺序：'IPv4' 是分配给客户端的地址，'P-t-P IPv4' 是服务端对端地址，
+			 * 优先取前者，否则页面会显示成 192.168.100.1（网关侧）。 */
+			ip:           tostr(pickField(u, ['IPv4', 'vpn-ipv4', 'P-t-P IPv4', 'ip'])),
+			ip6:          tostr(pickField(u, ['P-t-P IPv6', 'IPv6', 'vpn-ipv6'])),
+			remote_ip:    tostr(pickField(u, ['Remote IP', 'remote_ip'])),
+			device:       dev,
+			status:       tostr(pickField(u, ['Status'])),
+			connected_at: connStr,
+			since_ts:     ts,
+			uptime:       ts > 0 ? (now > ts ? now - ts : 0) : 0,
+			rx:           rx,
+			tx:           tx
+		});
+	}
+	return { users: out, count: length(out) };
+}
+
+/* 断开指定连接：优先按 id，其次按用户名 */
+function disconnect(id, user) {
+	let sock = occtlSocket();
+	if (length(tostr(id || ''))) {
+		let out = command(`occtl -s ${shellquote(sock)} disconnect id ${shellquote(tostr(id))} 2>&1`);
+		return { ok: true, detail: out };
+	}
+	if (length(tostr(user || ''))) {
+		let out = command(`occtl -s ${shellquote(sock)} disconnect user ${shellquote(tostr(user))} 2>&1`);
+		return { ok: true, detail: out };
+	}
+	return { error: 'missing id or user' };
+}
+
+/* ---------- 服务控制 ---------- */
+
+function serviceStatus() {
+	let uci = cursor();
+	let enable = tostr(uci.get('ocserv', 'config', 'enable') || '0');
+	let running = false;
+	/* 精确匹配 ocserv 主进程（-f 会匹配到 pgrep 自身或含 ocserv 字样的其它进程，改用 -x 匹配进程名）。
+	 * busybox pgrep 支持 -x 精确匹配进程名（comm）；ocserv 主进程名为 ocserv-main / ocserv。 */
+	let pid = trim(command('pgrep -x ocserv-main | head -1'));
+	if (!length(pid))
+		pid = trim(command('pgrep -x ocserv | head -1'));
+	running = length(pid) > 0;
+	return {
+		enable: enable == '1',
+		running: running,
+		pid: pid,
+		port: tostr(uci.get('ocserv', 'config', 'port') || '4443'),
+		max_clients: tostr(uci.get('ocserv', 'config', 'max_clients') || '8'),
+		zone: tostr(uci.get('ocserv', 'config', 'zone') || 'lan')
+	};
+}
+
+function serviceAction(action) {
+	if (!match(tostr(action || ''), /^(start|stop|restart|reload|enable|disable)$/))
+		return { error: 'invalid action' };
+	if (action == 'enable' || action == 'disable') {
+		let uci = cursor();
+		uci.set('ocserv', 'config', 'enable', action == 'enable' ? '1' : '0');
+		uci.commit('ocserv');
+		return { ok: true, action: action };
+	}
+	let out = command(`${INIT_SCRIPT} ${action} 2>&1`);
+	return { ok: true, action: action, detail: out };
+}
+
+/* ---------- 证书状态 ---------- */
+
+/* 读取服务器证书：有效期、签发者、是否自签（subject == issuer 即自签） */
+function certStatus() {
+	if (!access(SERVER_CERT))
+		return { exists: false, source: 'none' };
+	/* openssl x509 提取有效期与 subject/issuer */
+	let dates = command(`openssl x509 -in ${shellquote(SERVER_CERT)} -noout -dates 2>/dev/null`);
+	let notBefore = '';
+	let notAfter = '';
+	for (let line in split(dates, '\n')) {
+		let m = match(trim(line), /^notBefore=(.*)/);
+		if (m) notBefore = m[1];
+		let m2 = match(trim(line), /^notAfter=(.*)/);
+		if (m2) notAfter = m2[1];
+	}
+	let subject = trim(command(`openssl x509 -in ${shellquote(SERVER_CERT)} -noout -subject 2>/dev/null`));
+	let issuer = trim(command(`openssl x509 -in ${shellquote(SERVER_CERT)} -noout -issuer 2>/dev/null`));
+
+	/* 判断证书来源：自签 vs ACME。
+	 * ACME 证书由 Let's Encrypt / ZeroSSL 等公共 CA 签发，issuer 里含对应机构名；
+	 * 其余一律视为自签（ocserv 自签证书 subject/issuer 的 CN 可能不同，如 CN=ponwrt vs CN=ponwrt CA，
+	 * 所以不能用 subject==issuer 判断，改用 issuer 是否命中公共 CA 名单）。 */
+	let source = 'self-signed';
+	let selfSigned = true;
+	if (match(issuer, /Let's Encrypt|ZeroSSL|R3|E1|R10|E5|ISRG|Google Trust|Sectigo|DigiCert|COMODO|GlobalSign/i)) {
+		source = 'acme';
+		selfSigned = false;
+	}
+
+	/* 剩余天数：用 openssl -checkend 判断（busybox date 无法解析 9999 年这种超长有效期，
+	 * 会报 invalid date 导致算不出天数）。checkend 参数为秒数，返回码 0=未过期 1=已过期。
+	 * 自签证书常为"长期有效"（9999 年），这里用 100 年作为"长期"阈值。 */
+	let remainDays = -1;
+	let notExpiring = false;
+	let r100y = command(`openssl x509 -in ${shellquote(SERVER_CERT)} -noout -checkend 3153600000 2>/dev/null; echo rc=$?`);
+	if (match(r100y, /rc=0/)) {
+		notExpiring = true;
+		remainDays = 99999;
+	}
+	else if (length(notAfter)) {
+		/* 尝试逐档缩短窗口求剩余天数：从 1 天到 100 年二分，找到首个"未过期"窗口 */
+		let lo = 0, hi = 100 * 365;  /* 单位：天 */
+		let days = -1;
+		while (lo <= hi) {
+			let mid = int((lo + hi) / 2);
+			let sec = mid * 86400;
+			let chk = command(`openssl x509 -in ${shellquote(SERVER_CERT)} -noout -checkend ${sec} 2>/dev/null; echo rc=$?`);
+			if (match(chk, /rc=0/)) {
+				days = mid;
+				lo = mid + 1;   /* 还能更长，往上探 */
+			}
+			else {
+				hi = mid - 1;   /* 已过期，往下探 */
+			}
+		}
+		remainDays = days;
+	}
+
+	/* ACME 自动续期状态：luci-app-acme 用 acme.sh + cron。检查 acme 是否有真实证书条目。
+	 * 这里只做"可读探测"，不依赖 acme 内部实现细节。 */
+	let acmeConfigured = false;
+	if (access('/etc/config/acme')) {
+		let ac = readfile('/etc/config/acme');
+		acmeConfigured = match(ac, /option enabled ['"]?1['"]?/) !== null;
+	}
+
+	return {
+		exists: true,
+		source: source,
+		self_signed: selfSigned,
+		not_before: notBefore,
+		not_after: notAfter,
+		remain_days: remainDays,
+		subject: subject,
+		issuer: issuer,
+		acme_configured: acmeConfigured
+	};
+}
+
+/* ---------- ACME 证书自动化 ---------- *
+ * 只做一件事：把 acme 签好的证书喂给 ocserv（复制 + 自检 + 重启 + 失败回滚）。
+ * 域名不写死，统一从 uci 里那个定义了 domains 的 acme section 取 —— 换设备/换域名后页面与 cron 都自动跟随。
+ * 真正的写入逻辑在 /usr/sbin/vpn-cert-sync.sh 里，这里只负责调用与结果回传，
+ * 避免出现"脚本一套、页面另一套"的分裂。 */
+
+/* 找出第一个定义了某选项的 section 名（优先 enabled=1）。
+ * 不写死 section 名：LuCI 里新建条目的顺序不同，section 名就不同
+ * （今天叫 acme.cf，换设备后可能是 acme.cert 或 acme.@cert[0]）。
+ * 写死会让域名读不到、卡片显示"未配置"，而且不报错。 */
+function uciSectionWith(cfg, opt) {
+	let out = trim(command(`uci -q show ${shellquote(cfg)} 2>/dev/null`));
+	if (!length(out)) return '';
+	let fallback = '';
+	for (let line in split(out, '\n')) {
+		line = trim(line);
+		let kv = split(line, '=');
+		if (length(kv) < 2) continue;
+		let p = split(kv[0], '.');
+		if (length(p) != 3) continue;
+		if (p[0] != cfg || p[2] != opt) continue;
+		let en = trim(command(`uci -q get ${shellquote(`${cfg}.${p[1]}.enabled`)} 2>/dev/null`));
+		if (en == '1')
+			return p[1];
+		if (!length(fallback))
+			fallback = p[1];
+	}
+	return fallback;
+}
+
+/* 取 acme 配置里的第一个域名（与同步脚本用的是同一处权威来源） */
+function acmeDomain() {
+	let sec = uciSectionWith('acme', 'domains');
+	if (!length(sec)) return '';
+	let raw = trim(command(`uci -q get ${shellquote(`acme.${sec}.domains`)} 2>/dev/null`));
+	if (!length(raw)) return '';
+	let first = trim(split(raw, ' ')[0] ?? '');
+	if (!length(first)) return '';
+	if (match(first, /^[A-Za-z0-9][A-Za-z0-9.-]*$/) === null) return '';
+	return first;
+}
+
+function sha8(path) {
+	if (!length(path) || !access(path)) return '';
+	let m = match(trim(command(`sha256sum ${shellquote(path)} 2>/dev/null`)), /^([0-9a-f]{8})/);
+	return m ? m[1] : '';
+}
+
+/* 文件修改时间：这台机器没有 stat，用 date -r（busybox 支持） */
+function mtimeShort(path) {
+	if (!length(path) || !access(path)) return '';
+	return trim(command(`date -r ${shellquote(path)} '+%m-%d %H:%M' 2>/dev/null`));
+}
+
+function fileSize(path) {
+	if (!length(path) || !access(path)) return 0;
+	let out = trim(command(`wc -c < ${shellquote(path)} 2>/dev/null`));
+	return length(out) ? int(out) : 0;
+}
+
+/* 证书副本路径：只在 uci 里真的配过才用，否则回默认路径。
+ * 不写死 @server[0]：真实 section 名可能是 config 或别的名字，写死会一直取空。 */
+function ocservCertPath() {
+	let sec = uciSectionWith('ocserv', 'server_cert');
+	if (length(sec)) {
+		let p = trim(command(`uci -q get ${shellquote(`ocserv.${sec}.server_cert`)} 2>/dev/null`));
+		if (length(p)) return p;
+	}
+	return SERVER_CERT;
+}
+
+function ocservKeyPath() {
+	let sec = uciSectionWith('ocserv', 'server_key');
+	if (length(sec)) {
+		let p = trim(command(`uci -q get ${shellquote(`ocserv.${sec}.server_key`)} 2>/dev/null`));
+		if (length(p)) return p;
+	}
+	return SERVER_KEY;
+}
+
+function certAutoStatus() {
+	let domain = acmeDomain();
+	let srcCert = length(domain) ? `/etc/ssl/acme/${domain}.fullchain.crt` : '';
+	let srcKey  = length(domain) ? `/etc/ssl/acme/${domain}.key` : '';
+	let dstCert = ocservCertPath();
+	let dstKey  = ocservKeyPath();
+
+	/* 读 acme.sh 的续期元数据：下次续期时间 / 签发时间 / 续约天数 */
+	let nextText = '';
+	let nextDays = -1;
+	let createdText = '';
+	let renewDays = 0;
+	if (length(domain)) {
+		let conf = `/etc/acme/${domain}/${domain}.conf`;
+		if (access(conf)) {
+			let t = readfile(conf) || '';
+			let m = match(t, /Le_NextRenewTime='?(\d+)/);
+			if (m) {
+				let ts = int(m[1]);
+				nextText = trim(command(`date -d @${ts} '+%Y-%m-%d %H:%M' 2>/dev/null`));
+				let now = int(trim(command('date +%s')));
+				if (now > 0 && ts > now) nextDays = int((ts - now) / 86400);
+			}
+			let m2 = match(t, /Le_CertCreateTimeStr='?([^'\n]+)/);
+			if (m2) createdText = trim(m2[1]);
+			let m3 = match(t, /Le_RenewalDays='?(\d+)/);
+			if (m3) renewDays = int(m3[1]);
+		}
+	}
+
+	let srcExists = length(srcCert) && access(srcCert) && fileSize(srcCert) > 0;
+	let dstExists = access(dstCert);
+	let same = false;
+	if (srcExists && dstExists)
+		same = match(command(`cmp -s ${shellquote(srcCert)} ${shellquote(dstCert)} && echo same || echo diff`), /same/) !== null;
+
+	return {
+		ok: true,
+		domain: domain,
+		acme_enabled: match(readfile('/etc/config/acme') || '', /option enabled ['"]?1['"]?/) !== null,
+		paths: { src_cert: srcCert, src_key: srcKey, dst_cert: dstCert, dst_key: dstKey },
+		src: { exists: srcExists ? true : false, sha8: sha8(srcCert), mtime: mtimeShort(srcCert), size: fileSize(srcCert) },
+		dst: { exists: dstExists ? true : false, sha8: sha8(dstCert), mtime: mtimeShort(dstCert) },
+		same: same,
+		next: { text: nextText, days: nextDays },
+		renew_days: renewDays,
+		created: createdText,
+		/* 顺带带出最近一次同步日志，页面折叠展示，省掉一个只读 rpc */
+		log: command('logread -e vpn-cert-sync 2>/dev/null | tail -8')
+	};
+}
+
+/* 执行一次同步：调脚本，回传"改了没有 / ocserv 活不活 / 脚本输出" */
+function certApply() {
+	let script = '/usr/sbin/vpn-cert-sync.sh';
+	if (!access(script)) return { error: '固件里没有 vpn-cert-sync.sh，无法同步' };
+
+	let domain = acmeDomain();
+	if (!length(domain)) return { error: 'ACME 里没有配置域名，请先到 ACME 页面填写' };
+
+	let src = `/etc/ssl/acme/${domain}.fullchain.crt`;
+	if (!length(src) || !access(src) || fileSize(src) === 0)
+		return { error: 'ACME 证书文件不存在或为空，先在 ACME 页面申请' };
+
+	let dstCert = ocservCertPath();
+	let beforeSame = match(command(`cmp -s ${shellquote(src)} ${shellquote(dstCert)} && echo same || echo diff`), /same/) !== null;
+
+	/* 用 ##rc= 标记取真实退出码：command() 只回输出，拿不到 rc */
+	let raw = command(`DOMAIN=${shellquote(domain)} ${script} 2>&1; echo "##rc=$?"`);
+	let rc = 0;
+	let output = raw;
+	let m = match(raw, /##rc=(\d+)/);
+	if (m) {
+		rc = int(m[1]);
+		output = trim(replace(raw, /##rc=\d+$/, ''));
+	}
+
+	let alive = match(trim(command('pgrep -x ocserv-main 2>/dev/null')), /^\d+/) !== null;
+	let same = match(command(`cmp -s ${shellquote(src)} ${shellquote(dstCert)} && echo same || echo diff`), /same/) !== null;
+
+	return {
+		ok: rc == 0 && alive && same,
+		rc: rc,
+		before_same: beforeSame,
+		same: same,
+		alive: alive,
+		output: output,
+		domain: domain
+	};
+}
+
+/* ---------- 方法表 ---------- */
+
+const methods = {
+	list_users: { call: function() { return { users: readUsers() }; } },
+	add_user: {
+		args: { user: 'user', pass: 'pass' },
+		call: function(req) { return setUser(req.args?.user, req.args?.pass); }
+	},
+	passwd: {
+		args: { user: 'user', pass: 'pass' },
+		call: function(req) { return setUser(req.args?.user, req.args?.pass); }
+	},
+	del_user: {
+		args: { user: 'user' },
+		call: function(req) { return delUser(req.args?.user); }
+	},
+
+	online_users: { call: function() { return onlineUsers(); } },
+	disconnect: {
+		args: { id: 'id', user: 'user' },
+		call: function(req) { return disconnect(req.args?.id, req.args?.user); }
+	},
+
+	service_status: { call: function() { return serviceStatus(); } },
+	service_action: {
+		args: { action: 'action' },
+		call: function(req) { return serviceAction(req.args?.action); }
+	},
+
+	cert_status: { call: function() { return certStatus(); } },
+	cert_auto_status: { call: function() { return certAutoStatus(); } },
+	cert_apply: { call: function() { return certApply(); } }
+};
+
+return { 'luci.ocserv-admin': methods };

@@ -1,0 +1,26 @@
+#!/bin/sh
+# 认证钩子的分发入口。
+#
+# 为什么需要这个文件：
+#   OpenWrt 的 openvpn proto 会生成
+#     --auth-user-pass-verify '/usr/libexec/openvpn-hotplug' via-file
+#     --setenv user_auth_user_pass_verify 'sh /etc/openvpn/checkpass.sh'
+#   而 /etc/hotplug.d/openvpn/01-user 里按 script_type == "auth-user-pass-verify" 分发。
+#   OpenVPN 2.6 起实际传入的是 "user-pass-verify"，名字对不上 → 那个分支永远不命中
+#   → 认证脚本从不执行 → 任何用户名/密码都能连上（认证形同虚设）。
+#
+#   这里按新名字补一个自己的分发入口，不去改包自带的 01-user。
+#   文件名排最后，保证它的退出码成为 hotplug-call 的退出码，被 openvpn 采纳。
+#
+# 参数：$1=hotplug 类型（openvpn），$2=含用户名/密码的临时文件
+
+[ "$ACTION" = "user-pass-verify" ] || exit 0
+
+FILE="$2"
+case "$FILE" in
+	/*) ;;
+	*) exit 1 ;;
+esac
+[ -f "$FILE" ] || exit 1
+
+exec /bin/sh /etc/openvpn/checkpass.sh "$FILE"

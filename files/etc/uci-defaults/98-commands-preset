@@ -1,0 +1,42 @@
+#!/bin/sh
+# 预置 LuCI 自定义命令按钮（幂等：同名已存在则跳过）
+
+add_cmd() {
+    local name="$1" desc="$2" cmd="$3" param="${4:-0}"
+
+    uci -q show luci 2>/dev/null | grep -qF ".name='$name'" && return 0
+
+    uci add luci command >/dev/null 2>&1 || return 0
+    uci set luci.@command[-1].name="$name"
+    uci set luci.@command[-1].description="$desc"
+    uci set luci.@command[-1].command="$cmd"
+    uci set luci.@command[-1].param="$param"
+    uci set luci.@command[-1].public='0'
+}
+
+add_cmd "OVPN 认证日志" "看最近认证成功/失败与证书校验" \
+    "logread -e openvpn | grep -E 'AUTH_FAILED|VERIFY OK|user-pass' | tail -30"
+
+add_cmd "重启 rpcd 后端" "改完 luci.openvpn-admin 后加载新代码" \
+    "/etc/init.d/rpcd restart; sleep 1; ubus list | grep openvpn"
+
+add_cmd "谁在跑流量" "clients 探针状态与在线数" \
+    "/usr/libexec/clients-probe status | head -c 400"
+
+add_cmd "DNS 与出口体检" "ping 本机网关并验证 DNS 能否正常解析" \
+    "_gw=\$(uci -q get network.lan.gateway); [ -n \"\$_gw\" ] || _gw=\$(ip route 2>/dev/null | awk '/^default/{print \$3; exit}'); [ -n \"\$_gw\" ] && ping -c2 \"\$_gw\"; nslookup example.com"
+
+add_cmd "打包诊断信息" "生成 /tmp/diag.txt，排查时直接下载" \
+    "{ date; uci show network; ubus call luci.openvpn-admin access_status; nft list ruleset | head -60; logread | tail -80; } > /tmp/diag.txt; echo done: /tmp/diag.txt"
+
+add_cmd "探活任意主机" "在输入框填 IP 或域名，默认 ping 4 次" \
+    "ping -c 4" 1
+
+add_cmd "网络唤醒" "输入目标 MAC，从 br-lan 发魔术包" \
+    "etherwake -i br-lan" 1
+
+add_cmd "修复软件源" "注释镜像上 404 的 feed 并刷新 apk 索引" \
+    "/usr/libexec/fix-apk-feeds; apk update 2>&1 | tail -3"
+
+uci commit luci
+exit 0

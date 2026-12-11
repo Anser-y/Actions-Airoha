@@ -1,0 +1,13 @@
+{
+	"admin/vpn/vpn-admin": {
+		"title": "VPN 管理",
+		"order": 55,
+		"action": {
+			"type": "view",
+			"path": "vpn-admin"
+		},
+		"depends": {
+			"acl": [ "luci-app-vpn-admin" ]
+		}
+	}
+}

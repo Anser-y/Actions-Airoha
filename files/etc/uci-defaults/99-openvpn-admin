@@ -1,0 +1,87 @@
+#!/bin/sh
+# OpenVPN Web 管理页 - 首次启动初始化脚本
+# 幂等：只在首次运行或字段缺失时写入，不覆盖用户已改的配置。
+
+OVPN_DIR=/etc/openvpn
+PKI=$OVPN_DIR/pki
+USERS_DB=$OVPN_DIR/users.db
+ACCESS_CONF=$OVPN_DIR/access.conf
+CRL=$OVPN_DIR/crl.pem
+PROFILE_DIR=$OVPN_DIR/profiles
+
+mkdir -p "$PKI" "$PROFILE_DIR" 2>/dev/null
+chmod 700 "$PROFILE_DIR" 2>/dev/null
+
+# 旧版本把导出的 .ovpn（含私钥）放在 uhttpd 根目录下，可被免登录下载，这里清掉
+rm -rf /www/vpn-profiles 2>/dev/null
+
+# 0) 确保脚本可执行（从 Windows 提交到 GitHub 会丢失执行位，这里兜底）
+#    必须包含 /etc/init.d/ocserv：S50ocserv 无法执行 = ocserv 根本不启动 = VPN 全挂。
+#    本脚本由 /etc/init.d/boot(S10boot) source 执行，早于 S50ocserv，所以来得及修。
+for _f in \
+	/etc/init.d/ocserv \
+	/usr/sbin/vpn-cert-sync.sh \
+	/etc/openvpn/checkpass.sh \
+	/etc/openvpn/genovpn.sh \
+	/etc/hotplug.d/openvpn/99-ovpn-admin-auth \
+	/usr/libexec/fix-apk-feeds ; do
+	[ -f "$_f" ] && chmod 755 "$_f" 2>/dev/null
+done
+unset _f
+chmod 755 /usr/share/rpcd/ucode/luci.openvpn-admin 2>/dev/null
+chmod 755 /usr/share/rpcd/ucode/luci.ocserv-admin 2>/dev/null
+
+# 1) 初始化 access.conf（从 network.myvpn 读取域名/端口/协议作为默认值）
+if [ ! -f "$ACCESS_CONF" ]; then
+    domain=$(uci -q get network.myvpn.ddns)
+    port=$(uci -q get network.myvpn.port)
+    proto=$(uci -q get network.myvpn.ovpnproto)
+    case "$proto" in
+        *udp*) proto=udp ;;
+        *)     proto=tcp ;;
+    esac
+    [ -z "$domain" ] && domain="vpn.example.com"
+    [ -z "$port" ] && port=1194
+    cat > "$ACCESS_CONF" <<EOF
+# OpenVPN 接入设置（由 Web 管理页维护）
+domain=$domain
+port=$port
+proto=$proto
+EOF
+    chmod 600 "$ACCESS_CONF"
+fi
+
+# 2) 账号库：首次从 checkpass.sh 迁移现有硬编码账号为哈希
+#    现有账号密码由部署时通过参数传入；此处仅创建空库占位（含格式保护）。
+if [ ! -f "$USERS_DB" ]; then
+    : > "$USERS_DB"
+fi
+# 认证脚本以 nobody/nogroup 运行（openvpn 的 user/group 选项），需组可读
+chown root:nogroup "$USERS_DB" 2>/dev/null
+chmod 640 "$USERS_DB" 2>/dev/null
+
+# 3) 生成 CRL（若 easy-rsa PKI 存在但 crl 缺失）
+if [ -f /etc/easy-rsa/pki/ca.crt ] && [ ! -f "$CRL" ]; then
+    ( cd /etc/easy-rsa && EASYRSA_PKI=/etc/easy-rsa/pki easyrsa --batch gen-crl >/dev/null 2>&1 )
+    [ -f /etc/easy-rsa/pki/crl.pem ] && cp -f /etc/easy-rsa/pki/crl.pem "$CRL" && chmod 644 "$CRL"
+fi
+
+# 4) 以下两项都写 network.myvpn：干净刷机时该接口不存在，
+#    直接 uci set 会造出一个没有 proto 的空段，netifd 解析报错，故先判存在。
+if uci -q get network.myvpn >/dev/null; then
+
+    # max_clients 从 5 调到 15（仅当当前为 5 或缺失时设置，尊重用户后续修改）
+    cur=$(uci -q get network.myvpn.max_clients)
+    if [ -z "$cur" ] || [ "$cur" = "5" ]; then
+        uci set network.myvpn.max_clients=15
+        uci commit network
+    fi
+
+    # crl-verify 持久：netifd 的 openvpn.sh 支持 uci 的 crl_verify 选项
+    if [ -f "$CRL" ] && [ -z "$(uci -q get network.myvpn.crl_verify)" ]; then
+        uci set network.myvpn.crl_verify="$CRL"
+        uci commit network
+    fi
+fi
+
+exit 0

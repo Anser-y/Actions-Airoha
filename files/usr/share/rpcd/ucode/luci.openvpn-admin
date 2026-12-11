@@ -1,0 +1,578 @@
+#!/usr/bin/env ucode
+
+'use strict';
+
+/*
+ * OpenVPN Admin - rpcd/ucode backend
+ * 围绕 netifd 范式的 OpenVPN 服务端，提供账号/证书/在线状态/接入设置的只读与操作接口。
+ *
+ * 数据文件：
+ *   /etc/openvpn/users.db      账号哈希库  user:$6$salt$hash
+ *   /etc/openvpn/access.conf   接入设置    domain=... port=... proto=...
+ *   /etc/openvpn/pki/          证书（复用现有 CA，不重建）
+ *   /var/run/openvpn.myvpn.status  在线状态
+ */
+
+import { popen, open, readfile, writefile, lsdir, access, chmod, basename, dirname, mkdir, stat } from 'fs';
+import { cursor } from 'uci';
+
+const OVPN_DIR = '/etc/openvpn';
+const USERS_DB = `${OVPN_DIR}/users.db`;
+const ACCESS_CONF = `${OVPN_DIR}/access.conf`;
+const EASYRSA_PKI = '/etc/easy-rsa/pki';
+const OVPN_PKI = `${OVPN_DIR}/pki`;
+const STATUS_FILE = '/var/run/openvpn.myvpn.status';
+const CRL_FILE = `${OVPN_DIR}/crl.pem`;
+/* 导出的 .ovpn 含客户端私钥，绝不能放在 uhttpd 的 www 根目录下（静态文件不走鉴权） */
+const PROFILE_DIR = `${OVPN_DIR}/profiles`;
+
+/* ---------- 通用工具 ---------- */
+
+/* ucode 无全局 string()，用空串拼接转换 */
+function tostr(v) {
+	return v == null ? '' : ('' + v);
+}
+
+function shellquote(s) {
+	s = tostr(s);
+	return `'${replace(s, "'", "'\\''")}'`;
+}
+
+function command(cmd) {
+	let p = popen(cmd);
+	if (!p) return '';
+	let out = trim(p.read?.('all') || '');
+	/* 句柄不关会在 rpcd 常驻进程里累积 fd */
+	try { p.close(); } catch (e) { }
+	return out;
+}
+
+function validName(s) {
+	return match(tostr(s || ''), /^[A-Za-z0-9_-]{1,32}$/) !== null;
+}
+
+function readLines(path) {
+	if (!access(path))
+		return [];
+	let content = readfile(path);
+	let out = [];
+	for (let line in split(trim(content), '\n')) {
+		line = trim(line);
+		if (length(line) && !match(line, /^#/))
+			push(out, line);
+	}
+	return out;
+}
+
+function writeAtomic(path, content, mode) {
+	let tmp = `${path}.tmp`;
+	writefile(tmp, content);
+	if (mode != null)
+		chmod(tmp, mode);
+	command(`mv -f ${shellquote(tmp)} ${shellquote(path)}`);
+}
+
+/* 注意：ucode 没有 Number.prototype.toFixed，必须用 sprintf */
+function humanBytes(n) {
+	n = int(n || 0);
+	if (n < 1024) return `${n} B`;
+	if (n < 1048576) return sprintf('%.1f KB', n / 1024);
+	if (n < 1073741824) return sprintf('%.1f MB', n / 1048576);
+	return sprintf('%.2f GB', n / 1073741824);
+}
+
+/* 解析 "Mon Dec  7 21:00:00 2026" -> unix 秒，用 date -d 兜底 */
+function parseSinceDate(s) {
+	if (!length(s)) return 0;
+	let ts = command(`date -d ${shellquote(s)} +%s 2>/dev/null`);
+	return int(ts || 0);
+}
+
+function uptimeStr(ts) {
+	if (!ts) return '-';
+	let d = int(time()) - ts;
+	if (d < 0) d = 0;
+	if (d < 60) return `${d}s`;
+	if (d < 3600) return `${int(d / 60)}m`;
+	if (d < 86400) return `${int(d / 3600)}h ${int((d % 3600) / 60)}m`;
+	return `${int(d / 86400)}d ${int((d % 86400) / 3600)}h`;
+}
+
+/* ---------- 接入设置 access.conf ---------- */
+
+function readAccess() {
+	/* 用 seen 记录"文件里到底有没有这个键"，不能靠值判断：
+	 * 旧写法 `if (cfg.port == '1194') 用 uci 覆盖` 会把用户明确填的 1194 也覆盖掉，
+	 * 造成"接入填 1194、服务端 1197"时页面显示 1197 并谎报一致。 */
+	let cfg = { domain: '', port: '', proto: '' };
+	let seen = {};
+	for (let line in readLines(ACCESS_CONF)) {
+		let kv = split(line, '=');
+		if (length(kv) == 2) {
+			let k = trim(kv[0]);
+			let v = trim(kv[1]);
+			if (k == 'domain') { cfg.domain = v; seen.domain = true; }
+			if (k == 'port') { cfg.port = v; seen.port = true; }
+			if (k == 'proto') { cfg.proto = v; seen.proto = true; }
+		}
+	}
+	/* 兼容：只有文件缺失/缺键时才回退到 network.myvpn.* */
+	let uci = cursor();
+	if (!seen.domain) cfg.domain = tostr(uci.get('network', 'myvpn', 'ddns') || '');
+	if (!seen.port) cfg.port = tostr(uci.get('network', 'myvpn', 'port') || '');
+	if (!seen.proto) cfg.proto = 'tcp';
+	if (!length(cfg.port)) cfg.port = '1194';
+	if (!length(cfg.proto)) cfg.proto = 'tcp';
+	return cfg;
+}
+
+function writeAccess(domain, port, proto) {
+	domain = trim(tostr(domain || ''));
+	port = trim(tostr(port || ''));
+	proto = trim(tostr(proto || ''));
+	if (!match(domain, /^[A-Za-z0-9._-]{1,128}$/) || !match(port, /^\d{1,5}$/) || !match(proto, /^(tcp|udp)$/))
+		return { error: 'invalid params' };
+	/* 必须校验端口范围：只查 \d{1,5} 会让 99999 通过，写进去后导出的 .ovpn 端口非法 */
+	let pnum = int(port);
+	if (pnum < 1 || pnum > 65535)
+		return { error: 'port out of range (1-65535)' };
+	port = tostr(pnum);
+	let content = `# OpenVPN 接入设置（由 Web 管理页维护）\ndomain=${domain}\nport=${port}\nproto=${proto}\n`;
+	writeAtomic(ACCESS_CONF, content, 0o600);
+	return { ok: true };
+}
+
+/* ---------- 账号 ---------- */
+
+function readUsers() {
+	let out = [];
+	for (let line in readLines(USERS_DB)) {
+		let p = split(line, ':');
+		if (length(p) == 2)
+			push(out, { user: p[0], hash: substr(p[1], 0, 16) + '...' });
+	}
+	return out;
+}
+
+/* 一人一证的前提：证书 CN 必须有同名账号 */
+function userExists(u) {
+	for (let line in readLines(USERS_DB)) {
+		let p = split(line, ':');
+		if (length(p) == 2 && p[0] == u) return true;
+	}
+	return false;
+}
+
+function setUser(user, pass) {
+	if (!validName(user) || !length(tostr(pass || '')))
+		return { error: 'invalid user or password' };
+	pass = tostr(pass);
+	if (length(pass) < 6)
+		return { error: 'password too short (min 6)' };
+
+	let hash = command(`openssl passwd -6 ${shellquote(pass)} 2>/dev/null`);
+	if (!match(hash, /^\$6\$/))
+		return { error: 'failed to hash password' };
+
+	/* 读现有，替换或追加 */
+	let entries = {};
+	for (let line in readLines(USERS_DB)) {
+		let p = split(line, ':');
+		if (length(p) == 2) entries[p[0]] = p[1];
+	}
+	entries[user] = hash;
+
+	let content = '';
+	for (let u in entries)
+		content += `${u}:${entries[u]}\n`;
+	writeAtomic(USERS_DB, content, 0o640);
+	/* 认证脚本由 openvpn 以 nobody/nogroup 身份执行，账号库必须对该组可读 */
+	command(`chown root:nogroup ${shellquote(USERS_DB)} 2>/dev/null`);
+	return { ok: true, user: user };
+}
+
+/* delUser 需要 readCerts/revokeCert，放在证书段之后定义（ucode 不做函数提升） */
+
+
+
+/* ---------- 证书 ---------- */
+
+/* 解析 index.txt 的 ASN.1 时间 YYMMDDHHMMSSZ -> YYYY-MM-DD */
+function parseIdxDate(s) {
+	s = tostr(s || '');
+	let m = match(s, /^(\d{2})(\d{2})(\d{2})\d{6}Z$/);
+	if (!m) return '';
+	let yy = int(m[1]);
+	let year = (yy < 50 ? 2000 : 1900) + yy;
+	return sprintf('%04d-%s-%s', year, m[2], m[3]);
+}
+
+/* 从 /etc/easy-rsa/pki/index.txt 解析已签发证书
+ * 同一 CN 可能有多条记录（吊销后又重签），按 CN 合并：有有效证书就显示有效，否则显示已吊销 */
+function readCerts() {
+	let idx = `${EASYRSA_PKI}/index.txt`;
+	let byCn = {};
+	let order = [];
+	if (!access(idx)) return [];
+	for (let line in readLines(idx)) {
+		let f = split(line, '\t');
+		if (length(f) < 6) continue;
+		let status = f[0];           /* V=有效 R=已吊销 */
+		let cn = f[5];               /* /C=.. /CN=alice */
+		let m = match(cn, /\/CN=([^/]+)/);
+		if (m) cn = m[1];
+		/* 跳过 server / ca 证书 */
+		if (cn == 'server' || cn == 'ca') continue;
+		let entry = {
+			cn: cn,
+			status: status == 'R' ? 'revoked' : 'valid',
+			expires: parseIdxDate(f[1]),
+			revoked_on: status == 'R' ? parseIdxDate(f[2]) : ''
+		};
+		if (!(cn in byCn)) {
+			byCn[cn] = entry;
+			push(order, cn);
+		}
+		else if (byCn[cn].status != 'valid' && entry.status == 'valid') {
+			byCn[cn] = entry;       /* 重签后以有效的那条为准 */
+		}
+	}
+	/* 有效的排前面，已吊销的排后面 */
+	let out = [];
+	for (let cn in order)
+		if (byCn[cn].status == 'valid')
+			push(out, byCn[cn]);
+	for (let cn in order)
+		if (byCn[cn].status != 'valid')
+			push(out, byCn[cn]);
+	return out;
+}
+
+function genCert(name) {
+	if (!validName(name)) return { error: 'invalid cert name' };
+	if (name == 'server' || name == 'ca') return { error: 'reserved name' };
+	/* 一人一证：证书必须挂在同名账号上，否则签出来也登不进（认证脚本会比对 CN 与用户名） */
+	if (!userExists(name)) return { error: 'no such account' };
+	/* 检查是否已存在有效证书 */
+	let existing = false;
+	for (let c in readCerts())
+		if (c.cn == name && c.status == 'valid') existing = true;
+	if (existing) return { error: 'certificate already exists' };
+
+	let cmd = `cd /etc/easy-rsa && export EASYRSA_PKI=${EASYRSA_PKI} && export EASYRSA_VARS_FILE=/etc/easy-rsa/vars-server && easyrsa --batch build-client-full ${shellquote(name)} nopass 2>&1`;
+	let out = command(cmd);
+	/* 同步 crt/key 到 /etc/openvpn/pki 供 genovpn 使用 */
+	command(`mkdir -p ${shellquote(OVPN_PKI)}`);
+	command(`cp -f ${EASYRSA_PKI}/issued/${name}.crt ${OVPN_PKI}/${name}.crt 2>/dev/null`);
+	command(`cp -f ${EASYRSA_PKI}/private/${name}.key ${OVPN_PKI}/${name}.key 2>/dev/null`);
+	command(`chmod 600 ${OVPN_PKI}/${name}.key 2>/dev/null`);
+	/* 检查生成结果 */
+	if (!access(`${EASYRSA_PKI}/issued/${name}.crt`))
+		return { error: 'failed to generate certificate', detail: out };
+	/* 导出 .ovpn 由前端单独调用 download 完成（genOvpn 定义在本函数之后） */
+	return { ok: true, cn: name };
+}
+
+function revokeCert(name) {
+	if (!validName(name)) return { error: 'invalid cert name' };
+	/* 先确认真有一张"有效"证书：否则 easyrsa 会报 already revoked / unknown，
+	 * 而旧实现照样返回 ok，页面上会谎报"证书已吊销"。 */
+	let hasValid = false;
+	for (let c in readCerts())
+		if (c.cn == name && c.status == 'valid') hasValid = true;
+	if (!hasValid) return { error: 'no valid certificate for this cn' };
+
+	let cmd = `cd /etc/easy-rsa && export EASYRSA_PKI=${EASYRSA_PKI} && export EASYRSA_VARS_FILE=/etc/easy-rsa/vars-server && echo yes | easyrsa --batch revoke ${shellquote(name)} 2>&1`;
+	let out = command(cmd);
+	/* 重新生成 CRL */
+	command(`cd /etc/easy-rsa && export EASYRSA_PKI=${EASYRSA_PKI} && easyrsa --batch gen-crl >/dev/null 2>&1`);
+	if (access(`${EASYRSA_PKI}/crl.pem`))
+		command(`cp -f ${EASYRSA_PKI}/crl.pem ${shellquote(CRL_FILE)} && chmod 644 ${shellquote(CRL_FILE)}`);
+	/* 删掉导出的 ovpn，以及同步到 /etc/openvpn/pki 的 crt/key 副本（easy-rsa 已删原文件） */
+	command(`rm -f ${shellquote(PROFILE_DIR)}/${shellquote(name)}.ovpn ${shellquote(OVPN_PKI)}/${shellquote(name)}.crt ${shellquote(OVPN_PKI)}/${shellquote(name)}.key 2>/dev/null`);
+	return { ok: true, cn: name, detail: out };
+}
+
+/* 删除账号：连同其有效证书一起吊销，避免留下"有证书、无账号"的孤儿证书 */
+function delUser(user) {
+	if (!validName(user)) return { error: 'invalid user' };
+	let revoked = false;
+	for (let c in readCerts()) {
+		if (c.cn == user && c.status == 'valid') {
+			let r = revokeCert(user);
+			if (r.error) return { error: `revoke failed: ${r.error}` };
+			revoked = true;
+			break;
+		}
+	}
+	let out = [];
+	for (let line in readLines(USERS_DB)) {
+		let p = split(line, ':');
+		if (length(p) == 2 && p[0] != user)
+			push(out, line);
+	}
+	writeAtomic(USERS_DB, join('\n', out) + (length(out) ? '\n' : ''), 0o640);
+	command(`chown root:nogroup ${shellquote(USERS_DB)} 2>/dev/null`);
+	return { ok: true, revoked: revoked };
+}
+
+/* 提取 PEM 块（easy-rsa 的 .crt 前面有 OpenSSL 文本头，须剔除） */
+function pemBlock(path) {
+	if (!access(path)) return '';
+	return trim(command(`sed -n '/-----BEGIN /,/-----END /p' ${shellquote(path)} 2>/dev/null`));
+}
+
+/* 生成 .ovpn 到 /etc/openvpn/profiles/<name>.ovpn（0700，非 web 可访问） */
+function genOvpn(name) {
+	if (!validName(name)) return { error: 'invalid name' };
+	let cfg = readAccess();
+	/* domain 为空时导出的 remote 是空地址，客户端必然连不上，直接报错更好排查 */
+	if (!length(cfg.domain)) return { error: 'access domain is empty' };
+	let proto = cfg.proto == 'udp' ? 'udp-client' : 'tcp-client';
+
+	let body = `client\ndev tun\nproto ${proto}\nremote ${cfg.domain} ${cfg.port}\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\nverb 3\nmssfix 1350\nauth-user-pass\n`;
+	let caPem = pemBlock(`${OVPN_PKI}/ca.crt`);
+	if (length(caPem)) body += `<ca>\n${caPem}\n</ca>\n`;
+	let certPem = pemBlock(`${OVPN_PKI}/${name}.crt`);
+	if (length(certPem)) body += `<cert>\n${certPem}\n</cert>\n`;
+	let keyPem = pemBlock(`${OVPN_PKI}/${name}.key`);
+	if (length(keyPem)) body += `<key>\n${keyPem}\n</key>\n`;
+	/* tls-crypt-v2 client key（若存在，取最新） */
+	let tdir = `${OVPN_DIR}/myvpn/tls-crypt-v2-client`;
+	if (access(tdir)) {
+		let keys = lsdir(tdir);
+		if (length(keys)) {
+			/* 不用 keys[-1]：ucode 对负索引无保证；先排序再取末尾 */
+			sort(keys);
+			let latest = keys[length(keys) - 1];
+			let kp = `${tdir}/${latest}`;
+			if (access(kp))
+				body += `<tls-crypt-v2>\n${trim(readfile(kp))}\n</tls-crypt-v2>\n`;
+		}
+	}
+
+	command(`mkdir -p ${shellquote(PROFILE_DIR)}`);
+	writeAtomic(`${PROFILE_DIR}/${name}.ovpn`, body, 0o600);
+	return { ok: true, path: `${PROFILE_DIR}/${name}.ovpn` };
+}
+
+/* ---------- 在线状态 ---------- */
+
+function statusConnections() {
+	let connections = [];
+	let seen = {};
+	if (access(STATUS_FILE)) {
+		let lines = split(readfile(STATUS_FILE), '\n');
+		let inClient = false;
+		for (let line in lines) {
+			line = trim(line);
+			if (match(line, /^OpenVPN CLIENT LIST/)) { inClient = true; continue; }
+			if (match(line, /^ROUTING TABLE/)) break;
+			if (!inClient) continue;
+			if (match(line, /^Updated,/)) continue;
+			if (match(line, /^Common Name,/)) continue;
+			let f = split(line, ',');
+			if (length(f) < 5) continue;
+			let cn = trim(f[0]);
+			/* 2.6+ 会在地址前加传输层前缀，如 tcp4-server:1.2.3.4:5678 */
+			let addr = replace(trim(f[1]), /^(tcp|udp)[46]?(-[a-z]+)?:/, '');
+			let key = `${cn}@${addr}`;
+			if (seen[key]) continue;
+			seen[key] = true;
+			let since = trim(f[4]);
+			let ts = parseSinceDate(since);
+			push(connections, {
+				cn: cn,
+				addr: addr,
+				/* 状态文件列序：f[2]=服务端收到的字节(即客户端上传)，f[3]=服务端发出的(客户端下载)。
+				 * 前端「下行」列取 rx，所以统一成 rx=下行、tx=上行。 */
+				rx: humanBytes(f[3]),
+				tx: humanBytes(f[2]),
+				/* 原始字节数 + epoch：前端算在线时长与实时速率（humanBytes 后的串没法再算） */
+				rx_bytes: int(f[3] || 0),
+				tx_bytes: int(f[2] || 0),
+				since: since,
+				since_ts: ts,
+				uptime: uptimeStr(ts)
+			});
+		}
+	}
+	/* unique users */
+	let users = {};
+	for (let c in connections) users[c.cn] = true;
+	let uci = cursor();
+	let maxc = int(uci.get('network', 'myvpn', 'max_clients') || 5);
+	return {
+		connections: connections,
+		summary: {
+			total_connections: length(connections),
+			unique_users: length(users),
+			max_clients: maxc
+		}
+	};
+}
+
+/* ---------- 聚合：接入概况一致性校验 ---------- */
+
+function accessStatus() {
+	let cfg = readAccess();
+	let uci = cursor();
+	let srvPort = tostr(uci.get('network', 'myvpn', 'port') || '1194');
+	let srvProto = tostr(uci.get('network', 'myvpn', 'ovpnproto') || 'tcp-server');
+	if (match(srvProto, /udp/)) srvProto = 'udp'; else srvProto = 'tcp';
+	/* DNS 解析 vs WAN 口 IPv4（外部 API 在本机返回 IPv6，故读 WAN 口更准） */
+	let dnsIp = '';
+	if (length(cfg.domain))
+		/* 必须带 timeout：DNS 不可达时 busybox nslookup 会反复重试，
+		 * 接口会一直挂到 uhttpd 的 60s 脚本超时，前端表现就是页面长时间空白 */
+		dnsIp = command(`timeout 4 nslookup ${shellquote(cfg.domain)} 2>/dev/null | awk '/^Address:/{print $2}' | grep -v ':' | tail -1`);
+	let wanIp = command(`timeout 3 ifstatus wan 2>/dev/null | grep -m1 '"address"' | sed -E 's/.*"address": "([^"]+)".*/\\1/'`);
+	return {
+		domain: cfg.domain,
+		port: cfg.port,
+		proto: cfg.proto,
+		server_port: srvPort,
+		server_proto: srvProto,
+		port_match: cfg.port == srvPort,
+		proto_match: cfg.proto == srvProto,
+		dns_ip: dnsIp,
+		wan_ip: wanIp,
+		ip_match: (length(dnsIp) && length(wanIp) && dnsIp == wanIp)
+	};
+}
+
+/* ---------- 踢下线 ---------- */
+
+/* OpenVPN 标准管理接口：myvpn 接口需配置 management <host> <port>。
+ * 通过管理 socket 发送 kill <CN> 命令断开指定用户的所有连接。
+ * 管理接口地址从 network.myvpn.management 读取（形如 "127.0.0.1 7505"），默认 7505。 */
+
+function mgmtConf() {
+	/* management 值形如 "127.0.0.1 7505"，拆成 host + port */
+	let uci = cursor();
+	let raw = tostr(uci.get('network', 'myvpn', 'management') || '');
+	let host = '127.0.0.1';
+	let port = '7505';
+	if (length(raw)) {
+		let parts = split(raw, ' ');
+		let first = '';
+		let second = '';
+		/* 取第一个非空 token 作为 host，第二个作为 port */
+		let seen = 0;
+		for (let p in parts) {
+			p = trim(p);
+			if (!length(p)) continue;
+			if (seen == 0) first = p;
+			else if (seen == 1) second = p;
+			seen++;
+		}
+		if (length(first)) host = first;
+		if (length(second) && match(second, /^\d+$/)) port = second;
+	}
+	return { host: host, port: port };
+}
+
+/* 连接管理接口并执行命令，返回输出（含欢迎 banner）。 */
+function mgmtExec(cmd) {
+	/* 用 busybox nc 发命令：先发命令，sleep 让服务端有时间返回，再退出。
+	 * busybox 的 sleep 不支持小数、nc 不支持 -w，故用 (printf cmd; sleep 1) 管道喂给 nc，
+	 * 外层 timeout 兜底防挂死。 */
+	let c = mgmtConf();
+	let out = command(`(printf "${cmd}\\n"; sleep 1) | timeout 3 nc ${c.host} ${c.port} 2>/dev/null`);
+	return trim(out || '');
+}
+
+/* 断开指定 CN 的所有连接 */
+function disconnect(cn) {
+	if (!validName(cn)) return { error: 'invalid name' };
+	let out = mgmtExec(`kill ${shellquote(cn)}`);
+	/* 管理接口未启用时 nc 无输出且无错误码，这里给出明确提示 */
+	if (!length(out))
+		return { error: 'management interface not available (add management option to myvpn)' };
+	return { ok: true, cn: cn, detail: out };
+}
+
+/* ---------- 导出方法表 ---------- */
+
+const methods = {
+	list_users: { call: function() { return { users: readUsers() }; } },
+	/* cert=1 时同步签发同名证书（一人一证：账号与证书一次性创建） */
+	add_user: {
+		args: { user: 'user', pass: 'pass', cert: 'cert' },
+		call: function(req) {
+			let r = setUser(req.args?.user, req.args?.pass);
+			if (r.error) return r;
+			let wantCert = (tostr(req.args?.cert) == '1');
+			let has = false;
+			for (let c in readCerts())
+				if (c.cn == r.user && c.status == 'valid') has = true;
+			if (!wantCert) return { ok: true, user: r.user, cert: has ? 'exists' : 'none' };
+			if (has) return { ok: true, user: r.user, cert: 'exists' };
+			let g = genCert(r.user);
+			if (g.error) return { ok: true, user: r.user, cert_error: g.error };
+			return { ok: true, user: r.user, cert: 'created' };
+		}
+	},
+	passwd: {
+		args: { user: 'user', pass: 'pass' },
+		call: function(req) { return setUser(req.args?.user, req.args?.pass); }
+	},
+	del_user: {
+		args: { user: 'user' },
+		call: function(req) { return delUser(req.args?.user); }
+	},
+
+	list_certs: { call: function() { return { certs: readCerts() }; } },
+	gen_cert: {
+		args: { name: 'name' },
+		call: function(req) { return genCert(req.args?.name); }
+	},
+	revoke_cert: {
+		args: { name: 'name' },
+		call: function(req) { return revokeCert(req.args?.name); }
+	},
+	download: {
+		args: { name: 'name' },
+		call: function(req) {
+			let name = req.args?.name;
+			if (!validName(name)) return { error: 'invalid name' };
+			/* 没证书就直接报错，避免导出一个缺 <cert>/<key> 的残缺配置 */
+			if (!access(`${OVPN_PKI}/${name}.crt`) || !access(`${OVPN_PKI}/${name}.key`))
+				return { error: 'certificate not found' };
+			let g = genOvpn(name);
+			if (g && g.error) return g;
+			let p = `${PROFILE_DIR}/${name}.ovpn`;
+			return { content: access(p) ? readfile(p) : '', filename: `${name}.ovpn` };
+		}
+	},
+
+	status: { call: function() { return statusConnections(); } },
+	disconnect: {
+		args: { cn: 'cn' },
+		call: function(req) { return disconnect(req.args?.cn); }
+	},
+
+	get_access: { call: function() { return readAccess(); } },
+	set_access: {
+		args: { domain: 'domain', port: 'port', proto: 'proto' },
+		call: function(req) { return writeAccess(req.args?.domain, req.args?.port, req.args?.proto); }
+	},
+	access_status: { call: function() { return accessStatus(); } },
+
+	/* 手动迁移接口：由调用方传入 user/pass 写入 users.db；固件默认不预置任何账号 */
+	migrate_accounts: {
+		args: { user: 'user', pass: 'pass' },
+		call: function(req) {
+			if (length(readUsers())) return { ok: true, msg: 'already migrated' };
+			let u = req.args?.user;
+			let p = req.args?.pass;
+			/* 不再预置默认用户名：缺 user 或 pass 一律报错，由调用方显式传入，
+			 * 避免把部署者的真实用户名写进可公开的固件代码。 */
+			if (!u) return { error: 'missing user for migration' };
+			if (!p) return { error: 'missing password for migration' };
+			return setUser(u, p);
+		}
+	}
+};
+
+return { 'luci.openvpn-admin': methods };

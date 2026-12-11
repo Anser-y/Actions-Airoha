@@ -1,0 +1,37 @@
+{
+	"admin/vpn/vpn-admin/ocserv-main": {
+		"title": "服务端设置",
+		"order": 1,
+		"action": {
+			"type": "view",
+			"path": "ocserv/main"
+		},
+		"depends": {
+			"acl": [ "luci-app-ocserv" ]
+		}
+	},
+
+	"admin/vpn/vpn-admin/ocserv-user-config": {
+		"title": "用户配置",
+		"order": 2,
+		"action": {
+			"type": "view",
+			"path": "ocserv/user-config"
+		},
+		"depends": {
+			"acl": [ "luci-app-ocserv" ]
+		}
+	},
+
+	"admin/vpn/vpn-admin/ocserv-active-users": {
+		"title": "在线用户",
+		"order": 3,
+		"action": {
+			"type": "view",
+			"path": "ocserv/users"
+		},
+		"depends": {
+			"acl": [ "luci-app-ocserv" ]
+		}
+	}
+}

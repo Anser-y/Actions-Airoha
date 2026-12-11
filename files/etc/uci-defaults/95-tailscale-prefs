@@ -1,0 +1,75 @@
+#!/bin/sh
+# Tailscale 首启补齐。
+#
+# 背景：luci-app-tailscale-community 自带 tailscale-settings 服务，每次启动都会
+# 用 uci 里的值执行一遍 `tailscale set --ssh=... --advertise-routes=...`。uci 里
+# 缺 ssh / advertise_routes 时会被当成 0 和空，结果把之前手动设的 --ssh 和子网
+# 路由清掉（实测：RunSSH true→false、AdvertiseRoutes 变成 null）。
+#
+# 这里只补「键不存在」的情况，用户后来在 LuCI 里改过的值一律不动。
+
+[ -f /etc/config/tailscale ] || exit 0
+uci -q get tailscale.settings >/dev/null 2>&1 || exit 0
+
+[ -n "$(uci -q get tailscale.settings.ssh)" ] || \
+	uci set tailscale.settings.ssh='1'
+
+# ---- LAN 网段：开机时读实际值，不写死 ----
+# 写死的网段在换设备/换内网段时是错的（子网路由失效），也会把真实内网暴露在公开仓库里。
+# 按实际掩码逐位抹零主机位，/16、/20 这类非 /24 网段同样正确。
+lan_cidr() {
+	local cidr ip nm bits
+	# 1) 运行态：br-lan 上的 inet，形如 192.168.1.10/24
+	cidr=$(ip -4 addr show br-lan 2>/dev/null | awk '/inet /{print $2; exit}')
+	# 2) 兜底：uci 静态配置（首启那一刻 br-lan 可能还没起来）
+	if [ -z "$cidr" ]; then
+		ip=$(uci -q get network.lan.ipaddr)
+		[ -n "$ip" ] || return 1
+		nm=$(uci -q get network.lan.netmask)
+		if [ -n "$nm" ]; then
+			bits=$(echo "$nm" | awk -F. '{n=0; for (i=1;i<=4;i++) {v=$i+0; while (v>0) {n+=v%2; v=int(v/2)}} print n}')
+		else
+			bits=24
+		fi
+		cidr="$ip/$bits"
+	fi
+
+	# 逐位算网络地址：block = 2^(32-prefix)，net = ip32 - (ip32 % block)
+	echo "$cidr" | awk -F'[./]' '{
+		p = $5 + 0
+		# 前缀 <1 或 >32 一律判为无效：宁可跳过，也不能算出 0.0.0.0/0
+		# （那等于把整个公网声明成子网路由，Tailscale 会把全部流量往这台机器拉）
+		if (p < 1 || p > 32 || $1 == "") exit 1
+		ip32 = ((($1 + 0) * 256 + ($2 + 0)) * 256 + ($3 + 0)) * 256 + ($4 + 0)
+		block = 2 ^ (32 - p)
+		net = ip32 - (ip32 % block)
+		printf "%d.%d.%d.%d/%d\n", int(net / 16777216), int(net / 65536) % 256, int(net / 256) % 256, net % 256, p
+	}'
+}
+
+if [ -z "$(uci -q get tailscale.settings.advertise_routes 2>/dev/null)" ]; then
+	_subnet=$(lan_cidr)
+	# 推导不出来就跳过：宁可空着，也不写一个错的网段进去
+	if [ -n "$_subnet" ]; then
+		uci add_list tailscale.settings.advertise_routes="$_subnet"
+	fi
+	unset _subnet
+fi
+
+# hostname 跟随系统主机名：换设备后不会两台都叫同一个名字在 tailnet 里撞名
+[ -n "$(uci -q get tailscale.settings.hostname)" ] || {
+	_hn=$(uci -q get system.@system[0].hostname)
+	[ -n "$_hn" ] && uci set tailscale.settings.hostname="$_hn"
+	unset _hn
+}
+
+[ -n "$(uci -q get tailscale.settings.dns_mode)" ] || \
+	uci set tailscale.settings.dns_mode='disabled'
+
+uci commit tailscale
+
+# sysupgrade 不保留 /etc/rc.d 里的符号链接，开机自启要重新建
+[ -x /etc/init.d/tailscale ] && /etc/init.d/tailscale enable 2>/dev/null
+[ -x /etc/init.d/tailscale-settings ] && /etc/init.d/tailscale-settings enable 2>/dev/null
+
+exit 0

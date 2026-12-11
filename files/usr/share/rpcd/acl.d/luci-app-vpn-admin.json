@@ -1,0 +1,30 @@
+{
+	"luci-app-vpn-admin": {
+		"description": "VPN Admin - unified OpenVPN + OpenConnect management (accounts, certs, online users, access settings, disconnect)",
+		"read": {
+			"ubus": {
+				"luci.openvpn-admin": [
+					"list_users", "list_certs", "status", "get_access", "access_status", "download"
+				],
+				"luci.ocserv-admin": [
+					"list_users", "online_users", "service_status", "cert_status", "cert_auto_status"
+				],
+				"luci.wireguard": [ "getWgInstances" ],
+				"network.interface": [ "dump" ]
+			},
+			"uci": [ "network", "uhttpd", "ocserv" ]
+		},
+		"write": {
+			"ubus": {
+				"luci.openvpn-admin": [
+					"add_user", "passwd", "del_user", "gen_cert", "revoke_cert", "set_access", "disconnect", "migrate_accounts"
+				],
+				"luci.ocserv-admin": [
+					"add_user", "passwd", "del_user", "disconnect", "service_action", "cert_apply"
+				],
+				"network.interface": [ "restart" ],
+				"network.interface.*": [ "restart" ]
+			}
+		}
+	}
+}
