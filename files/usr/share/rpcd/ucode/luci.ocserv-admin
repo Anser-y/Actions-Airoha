@@ -450,7 +450,10 @@ function certStatus() {
 /* 找出第一个定义了某选项的 section 名（优先 enabled=1）。
  * 不写死 section 名：LuCI 里新建条目的顺序不同，section 名就不同
  * （今天叫 acme.cf，换设备后可能是 acme.cert 或 acme.@cert[0]）。
- * 写死会让域名读不到、卡片显示"未配置"，而且不报错。 */
+ * 写死会让域名读不到、卡片显示"未配置"，而且不报错。
+ * 必须跳过 enabled=0 的段：luci-app-acme 自带 example_wildcard / example_subdomain
+ * 两条示例（enabled 0），它们的 domains 里是 example.org —— 只按"定义过该选项"
+ * 取第一条，就会把示例当成真配置，页面谎报"已配置域名 example.org"。 */
 function uciSectionWith(cfg, opt) {
 	let out = trim(command(`uci -q show ${shellquote(cfg)} 2>/dev/null`));
 	if (!length(out)) return '';
@@ -465,6 +468,10 @@ function uciSectionWith(cfg, opt) {
 		let en = trim(command(`uci -q get ${shellquote(`${cfg}.${p[1]}.enabled`)} 2>/dev/null`));
 		if (en == '1')
 			return p[1];
+		/* 显式关掉的段一律不参与：它是模板示例，不是用户配置 */
+		if (en == '0')
+			continue;
+		/* 完全没有 enabled 选项的老配置才允许兜底匹配 */
 		if (!length(fallback))
 			fallback = p[1];
 	}

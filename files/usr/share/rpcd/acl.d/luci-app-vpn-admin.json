@@ -4,7 +4,8 @@
 		"read": {
 			"ubus": {
 				"luci.openvpn-admin": [
-					"list_users", "list_certs", "status", "get_access", "access_status", "download"
+					"list_users", "list_certs", "status", "get_access", "access_status", "download",
+					"pki_status"
 				],
 				"luci.ocserv-admin": [
 					"list_users", "online_users", "service_status", "cert_status", "cert_auto_status"
@@ -17,7 +18,8 @@
 		"write": {
 			"ubus": {
 				"luci.openvpn-admin": [
-					"add_user", "passwd", "del_user", "gen_cert", "revoke_cert", "set_access", "disconnect", "migrate_accounts"
+					"add_user", "passwd", "del_user", "gen_cert", "revoke_cert", "set_access", "disconnect", "migrate_accounts",
+					"pki_init"
 				],
 				"luci.ocserv-admin": [
 					"add_user", "passwd", "del_user", "disconnect", "service_action", "cert_apply"

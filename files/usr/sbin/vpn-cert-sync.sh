@@ -15,6 +15,8 @@
 # （今天是 acme.cf，明天可能是 acme.cert 或 acme.@cert[0]）。写死会退化成
 # 「域名读不到 → 静默跳过 → 证书永不同步 → 90 天后过期」，且不报任何错。
 # 这里按「哪个 section 定义了该选项就用哪个」定位，并优先选 enabled=1 的。
+# 必须跳过 enabled=0 的段：luci-app-acme 自带的 example_wildcard / example_subdomain
+# 示例段里写着 example.org，不跳过就会每天拿示例域名空跑一次。
 uci_section_with() {
 	_cfg="$1"; _opt="$2"
 	for _s in $(uci -q show "$_cfg" 2>/dev/null | sed -n "s/^$_cfg\.\([^.]*\)\.$_opt=.*/\1/p"); do
@@ -23,6 +25,8 @@ uci_section_with() {
 		fi
 	done
 	for _s in $(uci -q show "$_cfg" 2>/dev/null | sed -n "s/^$_cfg\.\([^.]*\)\.$_opt=.*/\1/p"); do
+		# 显式关掉的段是模板示例，不参与兜底
+		[ "$(uci -q get "$_cfg.$_s.enabled" 2>/dev/null)" = "0" ] && continue
 		echo "$_s"; return 0
 	done
 	return 1

@@ -248,11 +248,69 @@ function readCerts() {
 	return out;
 }
 
+/* ---------- PKI 体检 ---------- */
+
+function fileSizeOf(path) {
+	if (!access(path)) return 0;
+	let out = trim(command(`wc -c < ${shellquote(path)} 2>/dev/null`));
+	return length(out) ? int(out) : 0;
+}
+
+/* 签发客户端证书的前提是本机有一份可用 CA。
+ * 干净刷机后 /etc/easy-rsa/pki 只有空目录（固件刻意不带任何证书），
+ * easyrsa 会报 "Missing expected CA file: ca.crt"，旧实现把这个失败
+ * 包装成 ok:true 返回，页面于是显示"账号已创建"而证书根本没签出来。 */
+function pkiStatus() {
+	let hasCa     = access(`${EASYRSA_PKI}/ca.crt`);
+	let hasCaKey  = access(`${EASYRSA_PKI}/private/ca.key`);
+	let hasSrvCrt = access(`${OVPN_PKI}/server.crt`);
+	let hasSrvKey = access(`${OVPN_PKI}/server.key`);
+	let hasDh     = access(`${OVPN_PKI}/dh.pem`);
+	let hasCrl    = access(CRL_FILE);
+	let caSubject = '';
+	let caExpires = '';
+	if (hasCa) {
+		caSubject = trim(command(`openssl x509 -in ${shellquote(`${EASYRSA_PKI}/ca.crt`)} -noout -subject 2>/dev/null | sed 's/^subject=//'`));
+		caExpires = trim(command(`openssl x509 -in ${shellquote(`${EASYRSA_PKI}/ca.crt`)} -noout -enddate 2>/dev/null | sed 's/^notAfter=//'`));
+	}
+	let issued = 0;
+	for (let c in readCerts())
+		if (c.status == 'valid') issued++;
+	return {
+		has_ca: hasCa ? true : false,
+		has_ca_key: hasCaKey ? true : false,
+		has_server_cert: hasSrvCrt ? true : false,
+		has_server_key: hasSrvKey ? true : false,
+		has_dh: hasDh ? true : false,
+		has_crl: hasCrl ? true : false,
+		dh_size: fileSizeOf(`${OVPN_PKI}/dh.pem`),
+		ca_subject: caSubject,
+		ca_expires: caExpires,
+		issued: issued,
+		/* 一键初始化依赖这个常驻脚本（uci-defaults 里的同名脚本执行后会被删除） */
+		init_script: access('/usr/sbin/ovpn-pki-init.sh') ? true : false,
+		ready: (hasCa && hasCaKey && hasSrvCrt) ? true : false
+	};
+}
+
+/* CA 缺失时不能用 easyrsa 的空泛报错：直接给出可操作的提示，前端据此显示按钮 */
+function caMissingError() {
+	let st = pkiStatus();
+	if (st.has_ca && st.has_ca_key) return null;
+	if (st.has_ca_key && !st.has_ca)
+		return '本机 CA 私钥存在但证书缺失，无法签发；请检查 /etc/easy-rsa/pki/ca.crt';
+	return '本机还没有 CA（干净刷机后首次使用必须初始化一次），请到证书页点「初始化 PKI」';
+}
+
 function genCert(name) {
 	if (!validName(name)) return { error: 'invalid cert name' };
 	if (name == 'server' || name == 'ca') return { error: 'reserved name' };
 	/* 一人一证：证书必须挂在同名账号上，否则签出来也登不进（认证脚本会比对 CN 与用户名） */
 	if (!userExists(name)) return { error: 'no such account' };
+	/* 先判 CA：空 PKI 里 easyrsa 只会吐出 "Missing expected CA file"，
+	 * 提示不到"该去哪儿初始化"，使用者只会看到"签发失败"四个字。 */
+	let caErr = caMissingError();
+	if (caErr) return { error: caErr, code: 'no_ca', need_pki_init: true };
 	/* 检查是否已存在有效证书 */
 	let existing = false;
 	for (let c in readCerts())
@@ -328,6 +386,8 @@ function genOvpn(name) {
 	let cfg = readAccess();
 	/* domain 为空时导出的 remote 是空地址，客户端必然连不上，直接报错更好排查 */
 	if (!length(cfg.domain)) return { error: 'access domain is empty' };
+	/* 没有 CA 时导出的配置里不含 <ca>，客户端握手必失败，不如直接报错 */
+	if (!access(`${OVPN_PKI}/ca.crt`)) return { error: '本机 CA 缺失，导出的 .ovpn 会缺少 <ca> 段；请先初始化 PKI' };
 	let proto = cfg.proto == 'udp' ? 'udp-client' : 'tcp-client';
 
 	let body = `client\ndev tun\nproto ${proto}\nremote ${cfg.domain} ${cfg.port}\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\nverb 3\nmssfix 1350\nauth-user-pass\n`;
@@ -509,7 +569,9 @@ const methods = {
 			if (!wantCert) return { ok: true, user: r.user, cert: has ? 'exists' : 'none' };
 			if (has) return { ok: true, user: r.user, cert: 'exists' };
 			let g = genCert(r.user);
-			if (g.error) return { ok: true, user: r.user, cert_error: g.error };
+			/* 账号确实建成了，但证书失败必须让前端知道：
+			 * cert 标记 failed + cert_error 原文，前端据此弹"账号已创建，但证书签发失败"。 */
+			if (g.error) return { ok: true, user: r.user, cert: 'failed', cert_error: g.error, need_pki_init: g.need_pki_init ? true : false };
 			return { ok: true, user: r.user, cert: 'created' };
 		}
 	},
@@ -526,6 +588,31 @@ const methods = {
 	gen_cert: {
 		args: { name: 'name' },
 		call: function(req) { return genCert(req.args?.name); }
+	},
+
+	/* PKI 状态与一键初始化：首启脚本没跑成（或换了 pki 目录）时，
+	 * 使用者可以在证书页直接点按钮补齐，不必 ssh 进来。 */
+	pki_status: { call: function() { return pkiStatus(); } },
+	pki_init: {
+		call: function() {
+			let script = '/usr/sbin/ovpn-pki-init.sh';
+			if (!access(script))
+				return { error: '固件里没有 ovpn-pki-init.sh，无法自动初始化' };
+			/* ##rc 标记取真实退出码：command() 只回输出，拿不到 rc。
+			 * 脚本本身恒返回 0，成败以初始化后的 pki_status 为准。 */
+			let raw = command(`${script} 2>&1; echo "##rc=$?"`);
+			let rc = 0;
+			let output = raw;
+			let m = match(raw, /##rc=(\d+)/);
+			if (m) { rc = int(m[1]); output = trim(replace(raw, /##rc=\d+$/, '')); }
+			let st = pkiStatus();
+			return {
+				ok: (rc == 0 && st.has_ca) ? true : false,
+				rc: rc,
+				output: output,
+				status: st
+			};
+		}
 	},
 	revoke_cert: {
 		args: { name: 'name' },

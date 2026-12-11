@@ -28,6 +28,8 @@ var ovpnDisconnect = rpc.declare({ object: 'luci.openvpn-admin', method: 'discon
 var ovpnGetAccess  = rpc.declare({ object: 'luci.openvpn-admin', method: 'get_access',  expect: {} });
 var ovpnSetAccess  = rpc.declare({ object: 'luci.openvpn-admin', method: 'set_access',  params: { domain: 'domain', port: 'port', proto: 'proto' }, expect: {} });
 var ovpnAccessStat = rpc.declare({ object: 'luci.openvpn-admin', method: 'access_status', expect: {} });
+var ovpnPkiStatus  = rpc.declare({ object: 'luci.openvpn-admin', method: 'pki_status',  expect: {} });
+var ovpnPkiInit    = rpc.declare({ object: 'luci.openvpn-admin', method: 'pki_init',    expect: {} });
 
 /* ---------- OpenConnect 后端 ---------- */
 var ocListUsers  = rpc.declare({ object: 'luci.ocserv-admin', method: 'list_users',   expect: {} });
@@ -168,6 +170,11 @@ function restartButton(label, action) {
 
 function fmtResult(res, okMsg) {
 	if (res && res.error) { notify(_('操作失败: ') + res.error, 'danger'); return false; }
+	/* 账号建成但证书失败：既不能说"操作失败"（账号真的在），也不能报成功（证书没有） */
+	if (res && res.cert_error) {
+		notify(okMsg + _('，但证书签发失败：') + res.cert_error, 'warning');
+		return true;
+	}
 	notify(okMsg, 'success');
 	return true;
 }
@@ -284,12 +291,15 @@ var CURRENT_TAB = 0;
 /* 轮询钩子：buildPage 会重建 DOM，poll 只在全局注册一次，通过钩子指向最新的渲染函数。 */
 var LIVE = { refreshOnline: null };
 
-/* 全量数据拉取 */
+/* 全量数据拉取。
+ * pki_status 用 resolveDefault 兜底：任一 RPC 被 ACL 拒绝都会让 Promise.all 整体失败，
+ * 页面就停在"加载中"，等于一个附加功能把整页拖死。 */
 function fetchAll() {
 	return Promise.all([
 		ovpnListUsers(), ovpnListCerts(), ovpnStatus(), ovpnGetAccess(),
 		ocListUsers(), ocOnline(), ocSvcStatus(), ocCertStatus(),
-		wgInstances(), netIfDump(), ocCertAuto()
+		wgInstances(), netIfDump(), ocCertAuto(),
+		L.resolveDefault(ovpnPkiStatus(), {})
 	]);
 }
 
@@ -319,6 +329,7 @@ function buildPage(data) {
 		var wgData    = data[8] || {};
 		var netIfaces = (data[9] && data[9].interface) || [];
 		var certAuto  = data[10] || {};
+		var pki       = data[11] || {};
 
 		/* 账号归属：哪些用户名存在于哪个库 */
 		var ovpnByName = {};
@@ -667,9 +678,14 @@ function buildPage(data) {
 		/* 并发执行多个库操作，部分失败也给明确提示 */
 		function runMulti(jobs, okMsg) {
 			var fails = [];
+			var warns = [];
 			var pending = jobs.map(function(j) {
 				return j[1].then(function(res) {
-					if (res && res.error) fails.push(j[0] + ': ' + res.error);
+					if (res && res.error) { fails.push(j[0] + ': ' + res.error); return; }
+					/* 账号/密码写成功了，但证书签发失败：
+					 * 旧实现只判 res.error，把 cert_error 丢掉，于是页面报"账号已创建"，
+					 * 而证书页空空如也 —— 使用者只能靠翻 syslog 才知道发生了什么。 */
+					if (res && res.cert_error) warns.push(res.cert_error);
 				}, function(err) {
 					fails.push(j[0] + ': ' + (err && err.message ? err.message : err));
 				});
@@ -677,6 +693,9 @@ function buildPage(data) {
 			Promise.all(pending).then(function() {
 				if (fails.length) {
 					notify(_('部分操作失败: ') + fails.join('；'), 'warning');
+				} else if (warns.length) {
+					notify(okMsg + _('，但证书签发失败：') + warns.join('；') +
+						_('（账号仍可用，证书需修好后重签）'), 'warning');
 				} else {
 					notify(okMsg, 'success');
 				}
@@ -801,6 +820,46 @@ function buildPage(data) {
 		certPane.appendChild(E('h3', {}, _('OpenVPN 用户证书')));
 		certPane.appendChild(E('p', { 'class': 'vpn-hint' },
 			_('证书 CN 与账号同名才能登录。已吊销记录保留在库里供 CRL 使用，默认收起。')));
+
+		/* PKI 体检：没有 CA 时签发必然失败（账号能建、证书出不来、.ovpn 也导不出）。
+		 * 干净刷机后首启脚本会自动补齐，万一没跑成，这里给一键初始化。 */
+		var pkiBox = E('div', { 'class': 'vpn-block' });
+		if (!pki.ready) {
+			pkiBox.appendChild(E('div', { 'class': 'vpn-status warn' },
+				!pki.has_ca
+					? _('本机 CA 尚未初始化：账号可以创建，但客户端证书签不出来（.ovpn 也导不出）。点下面的按钮补齐 CA、服务端证书、DH 与吊销列表，约 15 秒。')
+					: _('PKI 不完整：CA 存在，但服务端证书缺失，客户端可能连不上。点下面的按钮补齐。')));
+			var pkiBtn = E('button', { 'class': 'btn cbi-button cbi-button-action important' }, _('初始化 PKI'));
+			var pkiOut = E('pre', { 'class': 'vpn-log', style: 'display:none' });
+			pkiBtn.addEventListener('click', function(ev) {
+				ev.preventDefault();
+				if (pkiBtn.disabled) return;
+				if (!confirm(_('将生成一份本机 CA 与服务端证书（已存在则完全不动）。CA 一旦生成，已签出的证书都以它为准。继续？'))) return;
+				pkiBtn.disabled = true;
+				pkiBtn.textContent = _('初始化中…');
+				ovpnPkiInit().then(function(res) {
+					if (res && res.error) throw new Error(res.error);
+					var ok = !!(res && res.ok);
+					notify(ok ? _('PKI 已就绪，现在可以签发客户端证书')
+						: _('PKI 初始化未完成，请查看下面的输出'), ok ? 'success' : 'danger');
+					if (res && res.output) { pkiOut.textContent = res.output; pkiOut.style.display = ''; }
+					if (ok) setTimeout(function() { refreshAll(); }, 800);
+					else { pkiBtn.disabled = false; pkiBtn.textContent = _('初始化 PKI'); }
+				}).catch(function(err) {
+					notify(_('初始化失败：') + (err && err.message ? err.message : err), 'danger');
+					pkiBtn.disabled = false;
+					pkiBtn.textContent = _('初始化 PKI');
+				});
+			});
+			pkiBox.appendChild(E('div', { 'class': 'vpn-actions' }, pkiBtn));
+			pkiBox.appendChild(pkiOut);
+		} else {
+			pkiBox.appendChild(E('p', { 'class': 'vpn-hint', style: 'margin:0' },
+				_('本机 CA：%s · 到期 %s · 已签发 %d 张有效证书 · DH 参数 %s')
+					.format(pki.ca_subject || _('未知'), pki.ca_expires || '-',
+						parseInt(pki.issued, 10) || 0, fmtBytes(pki.dh_size))));
+		}
+		certPane.appendChild(pkiBox);
 
 		var certFilter = 'valid';
 		var allCerts = ovpnCerts;

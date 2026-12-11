@@ -1,0 +1,8 @@
+#!/bin/sh
+# 首启补齐 OpenVPN PKI。真正逻辑在 /usr/sbin/ovpn-pki-init.sh：
+# uci-defaults 里的脚本被 boot 执行后会删除，而页面上的「初始化 PKI」按钮
+# 需要长期可调用，所以两边共用 sbin 下那一份，避免逻辑分叉。
+
+[ -x /usr/sbin/ovpn-pki-init.sh ] && /usr/sbin/ovpn-pki-init.sh
+
+exit 0
