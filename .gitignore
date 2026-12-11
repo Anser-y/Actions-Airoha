@@ -1,0 +1,19 @@
+# 运行时数据与私钥，绝不入库（固件要干净，刷到任何机器都能用）
+files/etc/openvpn/users.db
+files/etc/openvpn/access.conf
+files/etc/openvpn/easy-rsa/
+files/etc/ocserv/pki/
+files/etc/ocserv/profiles/
+files/etc/easy-rsa/pki/
+*.pem
+*.key
+*.crt
+*.csr
+*.ovpn
+*.conf.new
+*.req
+
+# 本地构建产物
+*.log
+build/
+dl/

@@ -1,5 +1,4 @@
-# Auto detect text files and perform LF normalization
-* text=auto
-
-# shell 脚本必须保持 LF，否则在 Linux runner 上会报 $'\r': command not found
-*.sh text eol=lf
+# 所有文本文件统一 LF 换行。
+# Windows 上提交时若被转成 CRLF，shell 脚本在 Linux runner 上会报
+# $'\r': command not found；files/ 覆盖层里的 ini/json/js 同样不能带 CR。
+* text=auto eol=lf
