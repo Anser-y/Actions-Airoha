@@ -3,10 +3,20 @@ src-git luci https://github.com/immortalwrt/luci.git
 src-git routing https://github.com/openwrt/routing.git
 src-git telephony https://github.com/openwrt/telephony.git
 #src-git video https://github.com/openwrt/video.git
-src-git pon_drivers https://github.com/zanbzx/openwrt-pon-drivers.git
-src-git pon_userspace https://github.com/zanbzx/OpenWrt_ONU_CONFIG.git
-src-git luci_airoha https://github.com/naoki66/luci-app-airoha.git
-src-git gecoosac https://github.com/laipeng668/luci-app-gecoosac.git
+# ── 以下三个 feed 用 ^<commit> 钉死版本：上游改坏/删库都不影响本仓库编译 ──
+# 语法依据源码树 scripts/feeds：src-git name url^<commit>
+#   -> git clone --depth 1 + git fetch --depth=1 <commit> + checkout；后续 update 直接跳过该 feed
+# pon_drivers   : PON MAC / 光模块前端驱动（kmod-airoha-xpon, kmod-airoha-pon-frontend）
+#                 342bb3ae = 2026-11-19，对应 r77 / r15，与本机已验证版本一致
+src-git pon_drivers https://github.com/zanbzx/openwrt-pon-drivers.git^342bb3ae83251e93ef39e12a5885baa31c44855a
+# pon_userspace : ONU 鉴权、pond 守护进程、luci-app-onu 页面
+#                 7fa0b19d = 2026-11-22
+src-git pon_userspace https://github.com/zanbzx/OpenWrt_ONU_CONFIG.git^7fa0b19d544007c0ddfece06401e96d23f9c7262
+# luci_airoha   : luci-app-airoha-npu（NPU 监控 / 风扇）
+#                 9263b4a6 = 2026-11-08
+src-git luci_airoha https://github.com/naoki66/luci-app-airoha.git^9263b4a64c5a76e51e9cafc88b5df432feec5ed4
+# 集客 AC 控制器：不需要，连同 .config 里的 luci-app-gecoosac 一并移除
+#src-git gecoosac https://github.com/laipeng668/luci-app-gecoosac.git
 #src-git targets https://github.com/openwrt/targets.git
 #src-git oldpackages http://git.openwrt.org/packages.git
 #src-link custom /usr/src/openwrt/custom-feed
