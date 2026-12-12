@@ -556,7 +556,7 @@ function buildPage(data) {
 				E('div', { 'class': 'vpn-row' }, [
 					E('span', { 'class': 't' }, _('账号名')),
 					nameInput,
-					E('div', { 'class': 'd' }, _('字母、数字、下划线、点、连字符，最长 32 字符'))
+					E('div', { 'class': 'd' }, _('字母、数字、下划线、连字符，最长 32 字符（证书 CN 与文件名都用它，所以不允许点）'))
 				]),
 				E('div', { 'class': 'vpn-row' }, [
 					E('span', { 'class': 't' }, _('密码（至少 6 位）')),
@@ -582,6 +582,14 @@ function buildPage(data) {
 						var name = (nameInput.value || '').trim();
 						var pass = passInput.value || '';
 						if (!name) { notify(_('请填写账号名'), 'warning'); nameInput.focus(); return; }
+						/* 必须在这里拦：OpenVPN 后端的 validName 只认 [A-Za-z0-9_-]（证书 CN 即文件名），
+						 * 而 OpenConnect 后端允许点。两协议一起勾时填 a.b 会出现
+						 * 「ocserv 建成、openvpn 失败」的半成品账号，只能在页面上看到一句
+						 * 语焉不详的「部分操作失败」。前端按更严的那一侧校验。 */
+						if (!/^[A-Za-z0-9_-]{1,32}$/.test(name)) {
+							notify(_('账号名只能包含字母、数字、下划线和连字符，最长 32 位'), 'warning');
+							nameInput.focus(); return;
+						}
 						if (pass.length < 6) { notify(_('密码至少 6 位'), 'warning'); passInput.focus(); return; }
 						var wantOvpn = ovpnChk.checked;
 						var wantOc = ocChk.checked;

@@ -102,7 +102,12 @@ mv -f "${DST_CERT}.new" "$DST_CERT"
 mv -f "${DST_KEY}.new"  "$DST_KEY"
 
 # 配置自检：证书损坏会让 ocserv 起不来，宁可回滚也不能断掉 VPN
-if ! /usr/sbin/ocserv -c "$OCSERV_CONF" -t >/dev/null 2>&1; then
+# 注意 $OCSERV_CONF 是 /etc/init.d/ocserv 启动时用模板生成的运行配置；
+# 若 ocserv 从未启动过，该文件不存在，此时 `ocserv -t` 必然报错——
+# 那是「配置还没生成」而不是「新证书有问题」，不能据此回滚并把同步判为失败。
+if [ ! -f "$OCSERV_CONF" ]; then
+	log "$OCSERV_CONF 不存在（ocserv 尚未启动过），跳过配置自检"
+elif ! /usr/sbin/ocserv -c "$OCSERV_CONF" -t >/dev/null 2>&1; then
 	log "新证书未通过 ocserv 配置自检，回滚"
 	cp -f "$PREV_DIR/server-cert.pem" "$DST_CERT" 2>/dev/null
 	cp -f "$PREV_DIR/server-key.pem"  "$DST_KEY"  2>/dev/null
